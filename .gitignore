@@ -1,0 +1,37 @@
+# Binaries
+/dbcli
+/dbcli.exe
+/dbcli-*
+/dist/
+*.exe
+*.test
+*.dll
+*.so
+*.dylib
+
+# Test / coverage artifacts
+coverage.out
+coverage.html
+*.out
+
+# Local databases
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.project
+.classpath
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
