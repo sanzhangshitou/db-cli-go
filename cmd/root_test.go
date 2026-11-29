@@ -12,6 +12,8 @@ import (
 	"dbcli/internal/driver"
 )
 
+// cliSQLResult / cliErrorResult 只用于测试：把 CLI 的 JSON 输出反序列化成结构体。
+// 字段 tag 必须和实际 JSON 字段名一致。
 type cliSQLResult struct {
 	OK        bool     `json:"ok"`
 	Type      string   `json:"type"`
@@ -32,12 +34,16 @@ type cliErrorResult struct {
 	} `json:"error"`
 }
 
+// runCLI 用内存缓冲区代替真实 stdin/stdout，避免测试污染终端。
+// args ...string 是可变参数，调用时可以直接传多个字符串。
 func runCLI(args ...string) (int, string) {
 	var out, errOut bytes.Buffer
 	code := Run(args, strings.NewReader(""), &out, &errOut)
 	return code, out.String()
 }
 
+// decodeCLIJSON 统一解析 JSON；失败时 t.Fatalf 会立即终止当前测试。
+// t.Helper() 让报错行号指向调用方，而不是这个辅助函数内部。
 func decodeCLIJSON(t *testing.T, raw string, v any) {
 	t.Helper()
 	if err := json.Unmarshal([]byte(raw), v); err != nil {
@@ -45,15 +51,17 @@ func decodeCLIJSON(t *testing.T, raw string, v any) {
 	}
 }
 
-// seedSQLite writes test data directly through the driver. The CLI itself is
-// always read-only, so fixtures cannot be created through Run().
+// seedSQLite 直接通过驱动写入测试数据。
+// CLI 本身是只读的，所以不能通过 Run() 建表/插入，只能绕过 CLI 用驱动造数据。
 func seedSQLite(t *testing.T, dbPath string, stmts ...string) {
 	t.Helper()
 	d := &driver.SQLite{}
+	// 注意 ReadOnly 未设置，零值为 false，因此允许写入。
 	cfg := config.Config{Type: "sqlite", Database: dbPath, MaxRows: 1000, Timeout: 10}
 	if err := d.Open(context.Background(), cfg); err != nil {
 		t.Fatalf("seed open: %v", err)
 	}
+	// defer 在函数返回时关闭驱动；这里用匿名函数是为了忽略 Close 的返回值。
 	defer func() { _ = d.Close() }()
 	for _, stmt := range stmts {
 		if _, err := d.Exec(context.Background(), stmt, 1000); err != nil {

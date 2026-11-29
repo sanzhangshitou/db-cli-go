@@ -5,7 +5,9 @@ import (
 	"testing"
 )
 
+// capRedisReply 是纯函数，直接用普通单元测试即可，不需要真实 Redis。
 func TestCapRedisReply(t *testing.T) {
+	// []any 是“元素类型为任意值”的切片。
 	arr := []any{"a", "b", "c", "d"}
 
 	got, truncated := capRedisReply(arr, false, 2)
@@ -35,6 +37,8 @@ func TestCapRedisReply(t *testing.T) {
 	}
 }
 
+// 表驱动测试：cases 里放输入和期望输出。
+// reflect.DeepEqual 可以比较两个切片/映射的内容是否完全一致。
 func TestSplitCommand(t *testing.T) {
 	cases := []struct {
 		in   string

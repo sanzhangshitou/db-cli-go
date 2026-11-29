@@ -2,6 +2,8 @@ package guard
 
 import "testing"
 
+// 同时断言“该放行的能放行”和“该拒绝的能拒绝”。
+// t.Errorf 只记录失败并继续执行，适合一次检查多组用例。
 func TestCheckSQLiteReadOnly(t *testing.T) {
 	allowed := []string{
 		"select 1",

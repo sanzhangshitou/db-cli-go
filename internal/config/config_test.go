@@ -5,6 +5,8 @@ import (
 	"testing"
 )
 
+// validSQLiteOptions 返回一份“最小可用参数”，供各测试复制后修改。
+// Go 结构体是值类型，函数返回副本，测试之间不会互相影响。
 func validSQLiteOptions() Options {
 	return Options{
 		Type:     "sqlite",
@@ -17,6 +19,8 @@ func validSQLiteOptions() Options {
 	}
 }
 
+// 测试函数必须以 Test 开头、接收 *testing.T。
+// t.Fatalf 会打印信息并立即结束当前测试。
 func TestNormalizeSQLite(t *testing.T) {
 	opts := validSQLiteOptions()
 	opts.Type = "SQLite"
@@ -64,6 +68,8 @@ func TestNormalizeSQLAliasConflict(t *testing.T) {
 	}
 }
 
+// 表驱动测试（table-driven test）是 Go 的常见写法：
+// 把用例写进切片，再循环执行，便于增删用例。
 func TestNormalizeValidationErrors(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -105,6 +111,7 @@ func TestNormalizeNonSQLiteRequiresHost(t *testing.T) {
 	}
 }
 
+// 循环验证各类型的默认端口；闭包/迭代变量在 Go 1.22+ 每轮都是新变量。
 func TestNormalizePortDefaults(t *testing.T) {
 	cases := []struct {
 		typ  string

@@ -1,3 +1,4 @@
+// Package cmd 中的 help.go 负责 --help / --schema 的 JSON 与文本输出。
 package cmd
 
 import (
@@ -8,11 +9,13 @@ import (
 	"dbcli/internal/config"
 )
 
-// Version is the CLI version reported by --help / --schema.
+// Version 是 CLI 版本号，--help / --schema 都从这里取值。
 const Version = "0.3.0"
 
 const usageLine = "dbcli --type <type> [--host <host>] [--port <port>] [--user <user>] [--pwd <pwd>] [--database <db>] --query <query>"
 
+// 包级变量：errorCodes 是切片，exitCodes 是 map（键值对）。
+// 它们与 --help 输出保持一致，修改时要同步。
 var errorCodes = []string{
 	"INVALID_ARGS",
 	"CONN_REFUSED",
@@ -31,6 +34,10 @@ var exitCodes = map[string]string{
 	"2": "invalid args",
 }
 
+// helpArg 描述一个参数的机器可读元数据。
+//
+// `json:"..."` 标签决定 JSON 字段名；omitempty 表示零值时省略该字段。
+// any 可以存放任意类型，这里用于 default（可能是 int/string/bool）。
 type helpArg struct {
 	Name          string         `json:"name"`
 	Alias         string         `json:"alias,omitempty"`
@@ -47,6 +54,7 @@ type helpExample struct {
 	Cmd         string `json:"cmd"`
 }
 
+// helpDoc 是 --help 的 JSON 顶层结构。
 type helpDoc struct {
 	Name         string            `json:"name"`
 	Version      string            `json:"version"`
@@ -59,6 +67,7 @@ type helpDoc struct {
 	ExitCodes    map[string]string `json:"exit_codes"`
 }
 
+// schemaDoc 是 --schema 的 JSON 结构，比 help 更“纯”，不含示例散文。
 type schemaDoc struct {
 	Name         string            `json:"name"`
 	Version      string            `json:"version"`
@@ -69,6 +78,7 @@ type schemaDoc struct {
 	ExitCodes    map[string]string `json:"exit_codes"`
 }
 
+// argDocs 返回全部参数元数据；--help 与 --schema 共用，保证契约一致。
 func argDocs() []helpArg {
 	return []helpArg{
 		{Name: "type", Alias: "-t", Required: true, Type: "enum", Enum: []string{"mysql", "pgsql", "redis", "sqlite"}, Description: "Database type (postgres is accepted as alias of pgsql)"},
@@ -90,6 +100,7 @@ func argDocs() []helpArg {
 	}
 }
 
+// buildHelpDoc 组装 --help 的 JSON 文档。
 func buildHelpDoc() helpDoc {
 	return helpDoc{
 		Name:        "dbcli",
@@ -143,8 +154,10 @@ func buildHelpDoc() helpDoc {
 	}
 }
 
-// printHelp writes help in JSON or text form. forceFormat is the explicit
-// --format value, or "" when the flag was not provided.
+// printHelp 按规则输出帮助：
+// - stdout 是 TTY -> 文本；
+// - stdout 非 TTY（Agent 子进程）-> JSON；
+// - forceFormat 非空时强制覆盖（json / text / table）。
 func printHelp(w io.Writer, forceFormat string, tty bool) int {
 	useJSON := !tty
 	switch forceFormat {
@@ -159,10 +172,12 @@ func printHelp(w io.Writer, forceFormat string, tty bool) int {
 		return 0
 	}
 
+	// textHelp 是格式化字符串，只有一个 %s 占位符，对应 Version。
 	fmt.Fprintf(w, textHelp, Version)
 	return 0
 }
 
+// printSchema 始终输出 JSON，不受 TTY 影响。
 func printSchema(w io.Writer) int {
 	writeIndentedJSON(w, schemaDoc{
 		Name:         "dbcli",
@@ -176,6 +191,8 @@ func printSchema(w io.Writer) int {
 	return 0
 }
 
+// writeIndentedJSON 输出带两空格缩进的 JSON。
+// SetEscapeHTML(false) 避免把 < > & 转义成 \u003c 等，方便人读。
 func writeIndentedJSON(w io.Writer, v any) {
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
@@ -183,6 +200,10 @@ func writeIndentedJSON(w io.Writer, v any) {
 	_ = enc.Encode(v)
 }
 
+// textHelp 是文本版帮助模板。
+//
+// Go 的原始字符串用反引号 ` 包裹，里面可以写双引号和换行，不必转义。
+// 模板末尾用 ` + "`..." + ` 的方式拼接，是为了在原始字符串中插入反引号。
 const textHelp = `dbcli v%s — Universal database query CLI for AI agents
 
 USAGE

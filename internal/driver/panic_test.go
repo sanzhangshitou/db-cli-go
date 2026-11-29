@@ -12,10 +12,13 @@ import (
 	"testing"
 )
 
-// The fake SQL driver panics from Rows.Next so the recovery path inside each
-// SQL driver's Exec can be exercised deterministically.
+// 本文件用一个“假 SQL 驱动”制造可控 panic：
+// 它实现了 database/sql/driver 的 Driver / Conn / Rows 接口，
+// 其中 Rows.Next 一定会 panic，用来验证各 SQL 驱动的 recover 逻辑。
 var (
+	// sync.Once 保证 sql.Register 只执行一次（重复注册同名驱动会 panic）。
 	panicDriverOnce sync.Once
+	// atomic.Bool 可安全记录 Rows.Close 是否被调用（可能跨 goroutine）。
 	panicRowsClosed atomic.Bool
 )
 
@@ -41,6 +44,7 @@ func (panicTestRows) Close() error {
 }
 func (panicTestRows) Next([]driver.Value) error { panic("boom from rows.Next") }
 
+// newPanicDB 注册假驱动并打开一个 *sql.DB。
 func newPanicDB(t *testing.T) *sql.DB {
 	t.Helper()
 	panicDriverOnce.Do(func() { sql.Register("dbcli_panic_test", panicTestDriver{}) })
@@ -52,6 +56,7 @@ func newPanicDB(t *testing.T) *sql.DB {
 	return db
 }
 
+// t.Run 创建子测试（subtest），表驱动地覆盖三种 SQL 驱动。
 func TestSQLDriversRecoverExecPanic(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {

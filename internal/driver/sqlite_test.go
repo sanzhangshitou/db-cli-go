@@ -10,6 +10,7 @@ import (
 	"dbcli/internal/config"
 )
 
+// sqliteTestConfig 构造测试用配置；ReadOnly 由参数控制，方便测试“可写种子数据”。
 func sqliteTestConfig(path string, readOnly bool) config.Config {
 	return config.Config{
 		Type:     "sqlite",
@@ -21,6 +22,8 @@ func sqliteTestConfig(path string, readOnly bool) config.Config {
 	}
 }
 
+// mustOpenSQLite 封装“打开失败就立刻终止测试”的样板代码。
+// t.Cleanup 注册的函数会在当前测试结束时自动执行，适合释放资源。
 func mustOpenSQLite(t *testing.T, path string, readOnly bool) *SQLite {
 	t.Helper()
 	d := &SQLite{}
@@ -31,6 +34,8 @@ func mustOpenSQLite(t *testing.T, path string, readOnly bool) *SQLite {
 	return d
 }
 
+// wantCLIError 断言错误是 *CLIError 且错误码匹配。
+// errors.As 会沿错误链查找目标类型，比直接类型断言更可靠。
 func wantCLIError(t *testing.T, err error, code string) *CLIError {
 	t.Helper()
 	var ce *CLIError
@@ -43,6 +48,7 @@ func wantCLIError(t *testing.T, err error, code string) *CLIError {
 	return ce
 }
 
+// t.TempDir() 会为每个测试创建独立临时目录，测试结束后自动删除。
 func TestSQLiteExecAndScan(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.db")
 	d := mustOpenSQLite(t, path, false)
