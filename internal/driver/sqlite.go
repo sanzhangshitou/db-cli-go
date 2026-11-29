@@ -43,6 +43,8 @@ func (d *SQLite) Open(ctx context.Context, cfg config.Config) error {
 		_ = db.Close()
 		return classifySQLite(err)
 	}
+	// Bound lock waits so a busy database cannot hang the CLI.
+	_, _ = db.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", cfg.Timeout*1000))
 	if cfg.ReadOnly {
 		if _, err := db.ExecContext(ctx, "PRAGMA query_only = ON"); err != nil {
 			_ = db.Close()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"strconv"
@@ -40,10 +41,19 @@ func (d *Postgres) Open(ctx context.Context, cfg config.Config) error {
 	if err != nil {
 		return New(CodeInternal, err.Error(), "")
 	}
+	// Single connection keeps the session-level hardening below effective.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return classifyPostgres(err, "open")
 	}
+
+	// Best-effort server-side hardening: read-only transactions and a
+	// server-side statement timeout.
+	_, _ = db.ExecContext(ctx, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+	_, _ = db.ExecContext(ctx, fmt.Sprintf("SET statement_timeout = %d", cfg.Timeout*1000))
+
 	d.db = db
 	return nil
 }

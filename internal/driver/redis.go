@@ -34,6 +34,7 @@ func (d *Redis) Open(ctx context.Context, cfg config.Config) error {
 	opts := &redis.Options{
 		Addr:         net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)),
 		DB:           cfg.DB,
+		Protocol:     2, // flat RESP2 arrays are easy to cap deterministically
 		DialTimeout:  time.Duration(cfg.Timeout) * time.Second,
 		ReadTimeout:  time.Duration(cfg.Timeout) * time.Second,
 		WriteTimeout: time.Duration(cfg.Timeout) * time.Second,
@@ -71,10 +72,32 @@ func (d *Redis) Exec(ctx context.Context, query string, maxRows int) (*Result, e
 		return nil, classifyRedis(err, "exec")
 	}
 	val, _ := cmd.Result()
-	if strings.EqualFold(args[0], "HGETALL") {
+	isHashGet := strings.EqualFold(args[0], "HGETALL")
+	val, truncated := capRedisReply(val, isHashGet, maxRows)
+	if isHashGet {
 		val = hashToMap(val)
 	}
-	return &Result{Raw: normalizeRedisValue(val)}, nil
+	return &Result{Raw: normalizeRedisValue(val), Truncated: truncated}, nil
+}
+
+// capRedisReply limits array replies so one command cannot flood the agent
+// context. HGETALL returns field/value pairs, so maxRows counts pairs.
+func capRedisReply(v any, hashGet bool, maxRows int) (any, bool) {
+	arr, ok := v.([]any)
+	if !ok || maxRows <= 0 {
+		return v, false
+	}
+	limit := maxRows
+	if hashGet {
+		if maxRows > len(arr)/2 {
+			return v, false
+		}
+		limit = maxRows * 2
+	}
+	if len(arr) <= limit {
+		return v, false
+	}
+	return arr[:limit], true
 }
 
 func (d *Redis) Close() error {

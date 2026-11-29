@@ -2,10 +2,14 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"dbcli/internal/config"
+	"dbcli/internal/driver"
 )
 
 type cliSQLResult struct {
@@ -24,6 +28,7 @@ type cliErrorResult struct {
 		Code       string `json:"code"`
 		Message    string `json:"message"`
 		Suggestion string `json:"suggestion"`
+		ManualSQL  string `json:"manual_sql"`
 	} `json:"error"`
 }
 
@@ -40,6 +45,23 @@ func decodeCLIJSON(t *testing.T, raw string, v any) {
 	}
 }
 
+// seedSQLite writes test data directly through the driver. The CLI itself is
+// always read-only, so fixtures cannot be created through Run().
+func seedSQLite(t *testing.T, dbPath string, stmts ...string) {
+	t.Helper()
+	d := &driver.SQLite{}
+	cfg := config.Config{Type: "sqlite", Database: dbPath, MaxRows: 1000, Timeout: 10}
+	if err := d.Open(context.Background(), cfg); err != nil {
+		t.Fatalf("seed open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	for _, stmt := range stmts {
+		if _, err := d.Exec(context.Background(), stmt, 1000); err != nil {
+			t.Fatalf("seed exec %q: %v", stmt, err)
+		}
+	}
+}
+
 func TestRunHelpAndSchemaIncludeSQLite(t *testing.T) {
 	code, out := runCLI("--help")
 	if code != 0 {
@@ -47,8 +69,9 @@ func TestRunHelpAndSchemaIncludeSQLite(t *testing.T) {
 	}
 	var help struct {
 		Args []struct {
-			Name string   `json:"name"`
-			Enum []string `json:"enum"`
+			Name    string   `json:"name"`
+			Enum    []string `json:"enum"`
+			Default any      `json:"default"`
 		} `json:"args"`
 		ErrorCodes []string `json:"error_codes"`
 	}
@@ -57,6 +80,9 @@ func TestRunHelpAndSchemaIncludeSQLite(t *testing.T) {
 	for _, a := range help.Args {
 		if a.Name == "type" {
 			typeEnum = a.Enum
+		}
+		if a.Name == "read-only" && a.Default != true {
+			t.Fatalf("--help read-only default = %v, want true", a.Default)
 		}
 	}
 	if !contains(typeEnum, "sqlite") {
@@ -72,10 +98,6 @@ func TestRunHelpAndSchemaIncludeSQLite(t *testing.T) {
 	}
 	var schema struct {
 		Types []string `json:"types"`
-		Args  []struct {
-			Name     string `json:"name"`
-			Required bool   `json:"required"`
-		} `json:"args"`
 	}
 	decodeCLIJSON(t, out, &schema)
 	if !contains(schema.Types, "sqlite") {
@@ -94,32 +116,21 @@ func contains(list []string, want string) bool {
 
 func TestRunSQLiteEndToEnd(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "app.db")
+	seedSQLite(t, dbPath,
+		"create table t(id integer primary key, name text, note text)",
+		"insert into t(id, name, note) values (1,'alice',null),(2,'bob','n'),(3,'carol','c'),(4,'dave','d'),(5,'eve','e')")
 
-	code, out := runCLI("-t", "sqlite", "-d", dbPath,
-		"-q", "create table t(id integer primary key, name text, note text)")
-	if code != 0 {
-		t.Fatalf("create table exit = %d, output = %s", code, out)
-	}
-	var created cliSQLResult
-	decodeCLIJSON(t, out, &created)
-	if !created.OK || created.Type != "sqlite" {
-		t.Fatalf("unexpected create result: %s", out)
-	}
-
-	// host/port are ignored for sqlite.
-	code, out = runCLI("-t", "sqlite", "-d", dbPath, "-H", "ignored", "-P", "1234",
-		"-q", "insert into t(id, name, note) values (1,'alice',null),(2,'bob','n'),(3,'carol','c'),(4,'dave','d'),(5,'eve','e')")
-	if code != 0 {
-		t.Fatalf("insert exit = %d, output = %s", code, out)
-	}
-
-	code, out = runCLI("-t", "sqlite", "-d", dbPath,
+	// host/port are ignored for sqlite and no --read-only flag is needed.
+	code, out := runCLI("-t", "sqlite", "-d", dbPath, "-H", "ignored", "-P", "1234",
 		"-q", "select id, name, note from t order by id", "--max-rows", "3")
 	if code != 0 {
 		t.Fatalf("select exit = %d, output = %s", code, out)
 	}
 	var res cliSQLResult
 	decodeCLIJSON(t, out, &res)
+	if !res.OK || res.Type != "sqlite" {
+		t.Fatalf("unexpected result: %s", out)
+	}
 	if len(res.Rows) != 3 || res.RowCount != 3 || !res.Truncated {
 		t.Fatalf("expected 3 truncated rows, got %s", out)
 	}
@@ -137,9 +148,9 @@ func TestRunSQLiteEndToEnd(t *testing.T) {
 	}
 
 	code, out = runCLI("-t", "sqlite", "-d", dbPath,
-		"-q", "select count(*) as c from t", "--read-only")
+		"-q", "select count(*) as c from t")
 	if code != 0 {
-		t.Fatalf("read-only select exit = %d, output = %s", code, out)
+		t.Fatalf("count exit = %d, output = %s", code, out)
 	}
 	var count cliSQLResult
 	decodeCLIJSON(t, out, &count)
@@ -154,14 +165,48 @@ func TestRunSQLiteEndToEnd(t *testing.T) {
 	}
 }
 
+func TestRunAlwaysReadOnlyReturnsManualSQL(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "app.db")
+	seedSQLite(t, dbPath,
+		"create table t(id integer primary key, name text)",
+		"insert into t(id, name) values (1, 'alice')")
+
+	write := "update t set name = 'hacked' where id = 1"
+	code, out := runCLI("-t", "sqlite", "-d", dbPath, "-q", write)
+	if code != 1 {
+		t.Fatalf("write exit = %d, want 1, output = %s", code, out)
+	}
+	var e cliErrorResult
+	decodeCLIJSON(t, out, &e)
+	if e.OK || e.Error.Code != "QUERY_DENIED" {
+		t.Fatalf("expected QUERY_DENIED, got %s", out)
+	}
+	if e.Error.ManualSQL != write {
+		t.Fatalf("manual_sql = %q, want %q", e.Error.ManualSQL, write)
+	}
+
+	// The blocked statement must not have been executed.
+	code, out = runCLI("-t", "sqlite", "-d", dbPath, "-q", "select name from t")
+	if code != 0 {
+		t.Fatalf("select exit = %d, output = %s", code, out)
+	}
+	var res cliSQLResult
+	decodeCLIJSON(t, out, &res)
+	if len(res.Rows) != 1 || res.Rows[0][0] != "alice" {
+		t.Fatalf("write was executed unexpectedly: %s", out)
+	}
+}
+
 func TestRunSQLiteErrors(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "app.db")
+	seedSQLite(t, dbPath, "create table t(id integer primary key, name text)")
 
 	cases := []struct {
-		name     string
-		args     []string
-		wantExit int
-		wantCode string
+		name       string
+		args       []string
+		wantExit   int
+		wantCode   string
+		wantManual bool
 	}{
 		{
 			name:     "missing database",
@@ -176,15 +221,28 @@ func TestRunSQLiteErrors(t *testing.T) {
 			wantCode: "QUERY_SYNTAX",
 		},
 		{
-			name:     "read-only insert denied",
-			args:     []string{"-t", "sqlite", "-d", dbPath, "-q", "insert into t values (1)", "--read-only"},
-			wantExit: 1,
-			wantCode: "QUERY_DENIED",
+			name:       "write denied without flag",
+			args:       []string{"-t", "sqlite", "-d", dbPath, "-q", "insert into t values (1, 'x')"},
+			wantExit:   1,
+			wantCode:   "QUERY_DENIED",
+			wantManual: true,
 		},
 		{
-			name: "read-only missing file",
+			name: "missing file in read-only mode",
 			args: []string{"-t", "sqlite", "-d", filepath.Join(t.TempDir(), "missing.db"),
-				"-q", "select 1", "--read-only"},
+				"-q", "select 1"},
+			wantExit: 2,
+			wantCode: "INVALID_ARGS",
+		},
+		{
+			name:     "max rows over limit",
+			args:     []string{"-t", "sqlite", "-d", dbPath, "-q", "select 1", "--max-rows", "10001"},
+			wantExit: 2,
+			wantCode: "INVALID_ARGS",
+		},
+		{
+			name:     "timeout over limit",
+			args:     []string{"-t", "sqlite", "-d", dbPath, "-q", "select 1", "--timeout", "301"},
 			wantExit: 2,
 			wantCode: "INVALID_ARGS",
 		},
@@ -203,6 +261,9 @@ func TestRunSQLiteErrors(t *testing.T) {
 			}
 			if e.Error.Message == "" || e.Error.Suggestion == "" {
 				t.Fatalf("error envelope missing message/suggestion: %s", out)
+			}
+			if tc.wantManual && e.Error.ManualSQL == "" {
+				t.Fatalf("expected manual_sql in error, got %s", out)
 			}
 		})
 	}

@@ -57,8 +57,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&query, "q", "", "")
 	fs.StringVar(&sqlText, "sql", "", "")
 	fs.StringVar(&format, "format", "json", "")
-	fs.IntVar(&maxRows, "max-rows", 1000, "")
-	fs.IntVar(&timeout, "timeout", 30, "")
+	fs.IntVar(&maxRows, "max-rows", config.DefaultMaxRows, "")
+	fs.IntVar(&timeout, "timeout", config.DefaultTimeout, "")
 	fs.BoolVar(&readOnly, "read-only", false, "")
 	fs.BoolVar(&help, "help", false, "")
 	fs.BoolVar(&help, "h", false, "")
@@ -106,18 +106,20 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		Format:   format,
 		MaxRows:  maxRows,
 		Timeout:  timeout,
-		ReadOnly: readOnly,
 	})
 	if err != nil {
 		fail(stdout, driver.New(driver.CodeInvalidArgs, err.Error(), "运行 dbcli --help 查看参数用法"))
 		return 2
 	}
 
-	if cfg.ReadOnly {
-		if err := guard.Check(cfg.Type, cfg.Query); err != nil {
-			fail(stdout, driver.New(driver.CodeQueryDenied, err.Error(), "去掉 --read-only 才能执行写操作；生产环境建议使用只读账号"))
-			return 1
-		}
+	// Read-only is always enforced, regardless of --read-only. Write
+	// statements are never executed; instead the exact SQL is returned in
+	// error.manual_sql so the agent can ask the user to run it manually.
+	if err := guard.Check(cfg.Type, cfg.Query); err != nil {
+		e := driver.New(driver.CodeQueryDenied, err.Error(), "dbcli 为只读工具，已阻止修改数据；请将 error.manual_sql 交给用户手动执行")
+		e.ManualSQL = cfg.Query
+		fail(stdout, e)
+		return 1
 	}
 
 	d, err := driver.NewForType(cfg.Type)

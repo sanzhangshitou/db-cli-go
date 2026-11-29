@@ -30,6 +30,9 @@ type CLIError struct {
 	Code       string `json:"code"`
 	Message    string `json:"message"`
 	Suggestion string `json:"suggestion"`
+	// ManualSQL carries the blocked statement when the query would modify
+	// data, so the agent can hand it to the user for manual execution.
+	ManualSQL string `json:"manual_sql,omitempty"`
 }
 
 func (e *CLIError) Error() string {

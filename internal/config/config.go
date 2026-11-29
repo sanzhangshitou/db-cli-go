@@ -5,6 +5,15 @@ import (
 	"strings"
 )
 
+// Limits keep a single CLI call from returning huge payloads or running for
+// too long.
+const (
+	DefaultMaxRows = 1000
+	MaxRowsLimit   = 10000
+	DefaultTimeout = 30
+	TimeoutLimit   = 300
+)
+
 // Config is the normalized configuration used by drivers.
 type Config struct {
 	Type     string
@@ -23,6 +32,7 @@ type Config struct {
 
 // Options is the raw flag input. The *Set fields record whether the flag was
 // explicitly provided, because defaults (port/user/query alias) depend on it.
+// Read-only is intentionally not an option: it is always enforced.
 type Options struct {
 	Type     string
 	Host     string
@@ -39,7 +49,6 @@ type Options struct {
 	Format   string
 	MaxRows  int
 	Timeout  int
-	ReadOnly bool
 }
 
 // Normalize validates raw options, applies type-dependent defaults and returns
@@ -114,11 +123,11 @@ func Normalize(o Options) (*Config, error) {
 		return nil, fmt.Errorf("unsupported --format %q (want json or table)", o.Format)
 	}
 
-	if o.MaxRows < 1 {
-		return nil, fmt.Errorf("--max-rows must be >= 1, got %d", o.MaxRows)
+	if o.MaxRows < 1 || o.MaxRows > MaxRowsLimit {
+		return nil, fmt.Errorf("--max-rows must be between 1 and %d, got %d", MaxRowsLimit, o.MaxRows)
 	}
-	if o.Timeout < 1 {
-		return nil, fmt.Errorf("--timeout must be >= 1, got %d", o.Timeout)
+	if o.Timeout < 1 || o.Timeout > TimeoutLimit {
+		return nil, fmt.Errorf("--timeout must be between 1 and %d seconds, got %d", TimeoutLimit, o.Timeout)
 	}
 
 	return &Config{
@@ -133,6 +142,8 @@ func Normalize(o Options) (*Config, error) {
 		Format:   format,
 		MaxRows:  o.MaxRows,
 		Timeout:  o.Timeout,
-		ReadOnly: o.ReadOnly,
+		// dbcli never allows data modification; drivers also enforce this at
+		// the session level where the backend supports it.
+		ReadOnly: true,
 	}, nil
 }

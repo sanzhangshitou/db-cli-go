@@ -38,6 +38,13 @@ var sqlWriteWords = map[string]bool{
 	"CALL":     true,
 	"SET":      true,
 	"LOCK":     true,
+	"COPY":     true,
+	"VACUUM":   true,
+	"REINDEX":  true,
+	"ATTACH":   true,
+	"DETACH":   true,
+	"EXECUTE":  true,
+	"EXEC":     true,
 }
 
 func checkSQL(query string) error {
@@ -57,14 +64,60 @@ func checkSQL(query string) error {
 	if !sqlAllowed[first] {
 		return fmt.Errorf("statement %s is not allowed in read-only mode (allowed: SELECT, SHOW, DESCRIBE, EXPLAIN, WITH)", first)
 	}
-	if first == "WITH" {
-		for _, w := range words(strings.ToUpper(body)) {
+
+	toks := words(strings.ToUpper(body))
+	switch first {
+	case "WITH", "EXPLAIN":
+		// EXPLAIN ANALYZE / CTE bodies can execute writes, so inspect the body.
+		for _, w := range toks {
 			if sqlWriteWords[w] {
-				return fmt.Errorf("WITH query contains write operation %s, denied in read-only mode", w)
+				return fmt.Errorf("%s query contains write operation %s, denied in read-only mode", first, w)
 			}
+		}
+	case "SELECT":
+		if hasLockingClause(toks) {
+			return fmt.Errorf("locking reads (FOR UPDATE / FOR SHARE / LOCK IN SHARE MODE) are not allowed in read-only mode")
+		}
+		if hasSequence(toks, "INTO", "OUTFILE") || hasSequence(toks, "INTO", "DUMPFILE") {
+			return fmt.Errorf("SELECT INTO file is not allowed in read-only mode")
 		}
 	}
 	return nil
+}
+
+func hasLockingClause(toks []string) bool {
+	for i, w := range toks {
+		if w == "LOCK" {
+			return true
+		}
+		if w == "FOR" {
+			for j := i + 1; j < len(toks) && j <= i+3; j++ {
+				if toks[j] == "UPDATE" || toks[j] == "SHARE" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func hasSequence(toks []string, seq ...string) bool {
+	if len(seq) == 0 || len(toks) < len(seq) {
+		return false
+	}
+	for i := 0; i+len(seq) <= len(toks); i++ {
+		match := true
+		for j, s := range seq {
+			if toks[i+j] != s {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 // stripLeadingComments removes leading whitespace, "--" line comments and
@@ -114,7 +167,6 @@ var redisReadOnly = map[string]bool{
 	"TYPE":          true,
 	"TTL":           true,
 	"PTTL":          true,
-	"KEYS":          true,
 	"SCAN":          true,
 	"RANDOMKEY":     true,
 	"DBSIZE":        true,

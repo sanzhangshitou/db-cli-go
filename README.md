@@ -5,7 +5,8 @@
 - 默认输出机器可读 JSON，人类表格需显式开启（`--format table`）
 - 结构化错误：有限错误码 + 可操作 `suggestion` + 约定退出码
 - `--help` / `--schema` 自描述，Agent 一次探测即可构造调用
-- 安全默认：只读白名单、行数上限、超时、密码不落命令行
+- **强制只读**：任何写语句都不会执行；返回 `QUERY_DENIED` 与 `error.manual_sql`，由 Agent 提示用户手动执行
+- 防失控：行数上限（默认 1000，最大 10000）、超时（默认 30s，最大 300s），并在会话层启用只读/超时/行数限制
 - 单文件二进制，纯 Go 依赖（SQLite 也不例外），支持交叉编译
 
 ## 支持的类型
@@ -50,8 +51,8 @@ dbcli --type redis --host 127.0.0.1 --port 6379 --db 0 --query "HGETALL user:1"
 # SQLite
 dbcli --type sqlite --database ./app.db --query "select * from users limit 10"
 
-# 只读 + 表格输出
-dbcli -t sqlite -d ./app.db -q "select * from users" --read-only --format table
+# 表格输出
+dbcli -t sqlite -d ./app.db -q "select * from users" --format table
 ```
 
 ## 参数
@@ -66,12 +67,12 @@ dbcli -t sqlite -d ./app.db -q "select * from users" --read-only --format table
 | `--pwd-file` | — | 否 | — | 从文件读取密码 |
 | `--database` | `-d` | sqlite 必填 | — | MySQL/PostgreSQL 库名；SQLite 文件路径 |
 | `--db` | — | 否 | `0` | Redis 逻辑库编号 |
-| `--query` | `-q` | 是 | — | SQL 或 Redis 命令 |
+| `--query` | `-q` | 是 | — | SQL 或 Redis 命令，仅允许读操作 |
 | `--sql` | — | 否 | — | `--query` 的别名，不可与 `--query` 同用 |
 | `--format` | — | 否 | `json` | `json` / `table` |
-| `--max-rows` | — | 否 | `1000` | 结果行数上限，超出置 `truncated: true` |
-| `--timeout` | — | 否 | `30` | 超时秒数 |
-| `--read-only` | — | 否 | `false` | 启用只读白名单（推荐） |
+| `--max-rows` | — | 否 | `1000` | 结果行数上限（1–10000），超出置 `truncated: true` |
+| `--timeout` | — | 否 | `30` | 超时秒数（1–300） |
+| `--read-only` | — | 否 | `true` | 始终启用，保留仅为兼容旧调用 |
 | `--help` | `-h` | 否 | — | 输出帮助；stdout 非 TTY 时自动输出 JSON |
 | `--schema` | — | 否 | — | 输出严格机器可读契约 |
 
@@ -114,11 +115,14 @@ Redis 返回值形态异构，不套 `columns`/`rows`，原样放入 `result`（
   "ok": true,
   "type": "redis",
   "result": {"field1": "v1", "field2": "v2"},
+  "truncated": false,
   "elapsed_ms": 1
 }
 ```
 
 ### 错误
+
+连接类错误：
 
 ```json
 {
@@ -127,6 +131,20 @@ Redis 返回值形态异构，不套 `columns`/`rows`，原样放入 `result`（
     "code": "CONN_REFUSED",
     "message": "dial tcp 127.0.0.1:3306: connect: connection refused",
     "suggestion": "检查 --host/--port 是否正确，数据库是否已启动"
+  }
+}
+```
+
+写操作被拒绝时，`error.manual_sql` 携带原语句，供 Agent 提示用户手动执行：
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "QUERY_DENIED",
+    "message": "statement UPDATE is not allowed in read-only mode (allowed: SELECT, SHOW, DESCRIBE, EXPLAIN, WITH)",
+    "suggestion": "dbcli 为只读工具，已阻止修改数据；请将 error.manual_sql 交给用户手动执行",
+    "manual_sql": "UPDATE users SET name = 'x' WHERE id = 1"
   }
 }
 ```
@@ -164,15 +182,30 @@ dbcli --schema  # 始终输出 JSON：严格类型契约
 
 `--help` 在终端（TTY）下输出文本，在管道/子进程（非 TTY）下输出 JSON；可用 `--help --format json` 或 `--help --format text` 强制覆盖。
 
-## 只读模式
+## 只读与安全边界
 
-`--read-only` 时：
+`dbcli` **始终只读**，`--read-only` 仅为兼容旧调用而保留，传 `false` 也不会放开写权限。
 
-- SQL（含 SQLite）：仅允许 `SELECT`、`SHOW`、`DESCRIBE`、`EXPLAIN`、`WITH`（递归体不含 DML），并拒绝含 `;` 的多语句
-- Redis：仅允许 `GET`、`MGET`、`HGET`、`HGETALL`、`SCAN`、`KEYS`、`TTL`、`TYPE`、`EXISTS`、`PING` 等读命令
-- SQLite 额外执行 `PRAGMA query_only = ON`；且不会因路径错误自动创建空库
+- SQL（MySQL / PostgreSQL / SQLite）：仅允许 `SELECT`、`SHOW`、`DESCRIBE`、`EXPLAIN`、`WITH`
+  - `WITH` 与 `EXPLAIN` 会扫描语句体，拒绝 `INSERT/UPDATE/DELETE/...`（防止 `EXPLAIN ANALYZE INSERT` 执行写入）
+  - 拒绝 `FOR UPDATE` / `FOR SHARE` / `LOCK IN SHARE MODE` 等加锁读
+  - 拒绝 `SELECT ... INTO OUTFILE/DUMPFILE`
+  - 拒绝含 `;` 的多语句
+- Redis：仅允许 `GET`、`MGET`、`HGET`、`HGETALL`、`SCAN`、`TTL`、`TYPE`、`EXISTS`、`PING` 等读命令
+  - 写命令（`SET`、`DEL`、`FLUSHALL`、`EVAL` 等）一律拒绝
+  - `KEYS` 因可能在大 keyspace 上占用大量 CPU 被移除，请使用 `SCAN`
+- 写操作不会连接数据库执行，直接返回 `QUERY_DENIED`，并在 `error.manual_sql` 返回原语句
 
-> 只读校验为“尽力而为”的关键字规则，高风险场景请同时使用数据库侧只读账号。
+会话级第二道防线：
+
+| 类型 | 措施 |
+| :--- | :--- |
+| MySQL | `SET SESSION TRANSACTION READ ONLY`、`sql_select_limit`（max-rows+1）、`MAX_EXECUTION_TIME` |
+| PostgreSQL | `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`、`statement_timeout` |
+| SQLite | `PRAGMA query_only = ON`、`PRAGMA busy_timeout`；只读模式不会创建新文件 |
+| Redis | 命令白名单；数组型结果按 `--max-rows` 截断并置 `truncated: true` |
+
+> 关键字规则为“尽力而为”，配合上表会话级只读在数据库侧阻断写入。高风险场景仍建议使用只读账号。
 
 ## 测试
 
@@ -180,7 +213,7 @@ dbcli --schema  # 始终输出 JSON：严格类型契约
 go test ./... -count=1
 ```
 
-覆盖：参数规范化、SQLite 驱动 CRUD/NULL/BLOB/截断、只读拦截、错误码映射、CLI 端到端（含 `--help`/`--schema`）。
+覆盖：参数规范化、SQLite 驱动 CRUD/NULL/BLOB/截断、始终只读与 `manual_sql`、Redis 命令白名单与结果截断、错误码映射、CLI 端到端（含 `--help`/`--schema`）。
 
 ## 交叉编译
 
@@ -214,7 +247,8 @@ SQLite 使用纯 Go 驱动（`modernc.org/sqlite`），交叉编译不需要 CGO
 
 ## 注意
 
-- 本工具不做交互式 shell、连接池复用与结果流式输出；每次调用为短生命周期进程。
+- 本工具不支持任何写操作：写语句只会以 `error.manual_sql` 返回，需用户手动执行。
+- 不提供交互式 shell、连接池复用与结果流式输出；每次调用为短生命周期进程。
 - `--pwd` 会进入 shell history / 进程列表，生产环境请使用环境变量、密码文件或 stdin。
 
 ## 许可证

@@ -21,6 +21,7 @@ type redisSuccess struct {
 	OK        bool   `json:"ok"`
 	Type      string `json:"type"`
 	Result    any    `json:"result"`
+	Truncated bool   `json:"truncated"`
 	ElapsedMS int64  `json:"elapsed_ms"`
 }
 
@@ -43,6 +44,7 @@ func Success(w io.Writer, typ string, res *driver.Result, format string) error {
 			OK:        true,
 			Type:      typ,
 			Result:    res.Raw,
+			Truncated: res.Truncated,
 			ElapsedMS: res.ElapsedMS,
 		})
 	}

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+
+	"dbcli/internal/config"
 )
 
 // Version is the CLI version reported by --help / --schema.
@@ -77,12 +79,12 @@ func argDocs() []helpArg {
 		{Name: "pwd-file", Required: false, Type: "string", Description: "Read password from file (trailing newline stripped)"},
 		{Name: "database", Alias: "-d", Required: false, Type: "string", Description: "Database name (MySQL/PostgreSQL) or SQLite database file path (required for sqlite)"},
 		{Name: "db", Required: false, Type: "int", Default: 0, Description: "Redis logical DB index"},
-		{Name: "query", Alias: "-q", Required: true, Type: "string", Description: "SQL statement (mysql/pgsql) or Redis command (redis)"},
+		{Name: "query", Alias: "-q", Required: true, Type: "string", Description: "SQL statement (mysql/pgsql/sqlite) or Redis read command (redis); must be read-only"},
 		{Name: "sql", Required: false, Type: "string", Description: "Alias of --query"},
 		{Name: "format", Required: false, Type: "enum", Enum: []string{"json", "table"}, Default: "json", Description: "Output format"},
-		{Name: "max-rows", Required: false, Type: "int", Default: 1000, Description: "Max rows to return"},
-		{Name: "timeout", Required: false, Type: "int", Default: 30, Description: "Timeout in seconds"},
-		{Name: "read-only", Required: false, Type: "bool", Default: false, Description: "Enforce read-only whitelist (recommended)"},
+		{Name: "max-rows", Required: false, Type: "int", Default: config.DefaultMaxRows, Description: fmt.Sprintf("Max rows to return (1-%d)", config.MaxRowsLimit)},
+		{Name: "timeout", Required: false, Type: "int", Default: config.DefaultTimeout, Description: fmt.Sprintf("Timeout in seconds (1-%d)", config.TimeoutLimit)},
+		{Name: "read-only", Required: false, Type: "bool", Default: true, Description: "Always enforced (kept for compatibility); write statements return QUERY_DENIED with error.manual_sql"},
 		{Name: "help", Alias: "-h", Required: false, Type: "bool", Default: false, Description: "Print help. JSON when stdout is not a TTY"},
 		{Name: "schema", Required: false, Type: "bool", Default: false, Description: "Print machine-readable schema and exit"},
 	}
@@ -115,6 +117,7 @@ func buildHelpDoc() helpDoc {
 				"ok":         true,
 				"type":       "redis",
 				"result":     map[string]string{"field1": "v1", "field2": "v2"},
+				"truncated":  false,
 				"elapsed_ms": 1,
 			},
 			"error": map[string]any{
@@ -123,6 +126,15 @@ func buildHelpDoc() helpDoc {
 					"code":       "CONN_REFUSED",
 					"message":    "...",
 					"suggestion": "...",
+				},
+			},
+			"write_denied": map[string]any{
+				"ok": false,
+				"error": map[string]string{
+					"code":       "QUERY_DENIED",
+					"message":    "statement UPDATE is not allowed in read-only mode (...)",
+					"suggestion": "dbcli 为只读工具，已阻止修改数据；请将 error.manual_sql 交给用户手动执行",
+					"manual_sql": "UPDATE users SET name = 'x' WHERE id = 1",
 				},
 			},
 		},
@@ -191,12 +203,12 @@ ARGS
       --pwd-file   string   optional   read password from file
   -d, --database   string   optional   MySQL/PostgreSQL database name, or SQLite file path (required for sqlite)
       --db         int      optional   redis logical DB, default 0
-  -q, --query      string   required   SQL or Redis command
+  -q, --query      string   required   SQL (read-only) or Redis read command
       --sql        string   optional   alias of --query
       --format     enum     optional   json (default) | table
-      --max-rows   int      optional   default 1000
-      --timeout    int      optional   seconds, default 30
-      --read-only  bool     optional   enforce read-only whitelist (recommended)
+      --max-rows   int      optional   default 1000, max 10000
+      --timeout    int      optional   seconds, default 30, max 300
+      --read-only  bool     optional   always enforced; kept for compatibility
   -h, --help       bool     optional   print help (JSON when not a TTY)
       --schema     bool     optional   print machine-readable schema and exit
 
@@ -208,8 +220,10 @@ EXAMPLES
 
 OUTPUT (default JSON)
   success (sql):   {"ok":true,"type":"mysql","columns":[...],"rows":[[...]],"row_count":1,"truncated":false,"elapsed_ms":3}
-  success (redis): {"ok":true,"type":"redis","result":...,"elapsed_ms":1}
+  success (redis): {"ok":true,"type":"redis","result":...,"truncated":false,"elapsed_ms":1}
   error:           {"ok":false,"error":{"code":"CONN_REFUSED","message":"...","suggestion":"..."}}
+  write denied:    {"ok":false,"error":{"code":"QUERY_DENIED","message":"...","suggestion":"...","manual_sql":"UPDATE ..."}}
+                   dbcli never executes writes; show manual_sql to the user instead.
 
 ERROR CODES
   INVALID_ARGS  CONN_REFUSED  CONN_TIMEOUT  AUTH_FAILED  QUERY_SYNTAX

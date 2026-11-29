@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"time"
@@ -34,10 +35,26 @@ func (d *MySQL) Open(ctx context.Context, cfg config.Config) error {
 	if err != nil {
 		return New(CodeInternal, err.Error(), "")
 	}
+	// Single connection keeps the session-level hardening below effective.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return classifyMySQL(err, "open")
 	}
+
+	// Best-effort server-side hardening: read-only transactions, a hard row
+	// cap and a server-side execution time cap. Unsupported variables are
+	// ignored (e.g. MariaDB's max_execution_time); the query whitelist remains
+	// the primary guard.
+	for _, stmt := range []string{
+		"SET SESSION TRANSACTION READ ONLY",
+		fmt.Sprintf("SET SESSION sql_select_limit = %d", cfg.MaxRows+1),
+		fmt.Sprintf("SET SESSION MAX_EXECUTION_TIME = %d", cfg.Timeout*1000),
+	} {
+		_, _ = db.ExecContext(ctx, stmt)
+	}
+
 	d.db = db
 	return nil
 }

@@ -42,6 +42,9 @@ func TestNormalizeSQLite(t *testing.T) {
 	if cfg.Query != "select 1" {
 		t.Fatalf("query = %q", cfg.Query)
 	}
+	if !cfg.ReadOnly {
+		t.Fatal("read-only must always be enabled")
+	}
 }
 
 func TestNormalizeSQLiteRequiresDatabase(t *testing.T) {
@@ -71,7 +74,9 @@ func TestNormalizeValidationErrors(t *testing.T) {
 		{"empty type", func(o *Options) { o.Type = "" }, "--type is required"},
 		{"bad format", func(o *Options) { o.Format = "yaml" }, "unsupported --format"},
 		{"max rows", func(o *Options) { o.MaxRows = 0 }, "--max-rows"},
+		{"max rows limit", func(o *Options) { o.MaxRows = MaxRowsLimit + 1 }, "--max-rows"},
 		{"timeout", func(o *Options) { o.Timeout = 0 }, "--timeout"},
+		{"timeout limit", func(o *Options) { o.Timeout = TimeoutLimit + 1 }, "--timeout"},
 		{"negative db", func(o *Options) { o.DB = -1 }, "--db"},
 	}
 	for _, tc := range cases {
