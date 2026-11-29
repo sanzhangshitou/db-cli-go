@@ -1,9 +1,16 @@
 # 通用数据库查询 CLI（Agent 专用）技术方案
 
-> 版本：v0.2（`--addr` 统一改为 `--host`，合入 `--help` 设计）  
-> 状态：草案  
-> 目标读者：开发、测试、运维  
-> 关联场景：AI Agent 通过子进程直接调用 CLI，查询 MySQL / PostgreSQL / Redis
+> 版本：v0.3  
+> 状态：已实现（Go）  
+> 目标读者：开发、测试、运维、AI Agent 集成方  
+> 关联场景：AI Agent 通过子进程调用 CLI，只读查询 MySQL / PostgreSQL / Redis / SQLite
+>
+> **v0.3 变更**
+> - 新增 SQLite（`--type sqlite`，纯 Go 驱动，无 CGO）
+> - 只读由“可选”改为**强制**：任何写语句都不会执行，`--read-only` 仅保留兼容
+> - 写操作返回 `QUERY_DENIED`，并新增 `error.manual_sql`，供 Agent 提示用户手动执行
+> - 新增 `--max-rows` / `--timeout` 硬上限，补充会话级只读、超时与行数限制
+> - Redis 结果按 `--max-rows` 截断并返回 `truncated`
 
 ---
 
@@ -13,29 +20,33 @@
 
 AI Agent 需要一种**统一、可预测、机器可消费**的方式连接多种数据库并执行查询。当前痛点：
 
-- 不同数据库客户端（`mysql`、`psql`、`redis-cli`）参数与输出格式各异，Agent 难以用同一套模板调用。
+- 不同数据库客户端（`mysql`、`psql`、`redis-cli`、`sqlite3`）参数与输出格式各异，Agent 难以用同一套模板调用。
 - 人类友好的输出（表格、颜色、分页）会消耗 Agent 上下文窗口，且难以稳定解析。
 - 错误信息非结构化，Agent 无法据此自动纠错或重试。
 - 陌生 CLI 的发现成本高，Agent 往往需要试错多次才能构造出正确调用。
+- Agent 直接持有数据库凭据风险高，一旦执行写操作可能破坏数据。
 
 ### 1.2 目标
 
 开发一个单二进制 CLI 工具 `dbcli`，满足：
 
-1. **统一参数集**：通过 `--type` 切换 `mysql` / `pgsql` / `redis`，其余参数保持一致。
-2. **Agent 原生输出**：默认输出稳定 JSON；人类格式需显式开启。
-3. **结构化错误**：有限错误码 + 可操作 suggestion + 约定退出码。
-4. **自描述**：`--help` / `--schema` 提供机器可读的能力描述，Agent 一次探测即可构造调用。
-5. **安全默认**：只读白名单、行数上限、超时、密码不明文落命令行。
-6. **零依赖分发**：交叉编译产出 Linux/macOS/Windows 单文件二进制。
+1. **统一参数集**：通过 `--type` 切换 `mysql` / `pgsql` / `redis` / `sqlite`，其余参数保持一致。
+2. **强制只读**：任何写语句都不执行，只返回待执行的 SQL，由 Agent 提示用户手动操作。
+3. **Agent 原生输出**：默认输出稳定 JSON；人类格式需显式开启。
+4. **结构化错误**：有限错误码 + 可操作 `suggestion` + 约定退出码。
+5. **自描述**：`--help` / `--schema` 提供机器可读的能力描述，Agent 一次探测即可构造调用。
+6. **防失控**：行数上限、查询超时、会话级限制，避免拉取海量数据、长时间占用 CPU 或阻塞数据库。
+7. **密码不落命令行**：优先环境变量 / 密码文件 / stdin。
+8. **零依赖分发**：交叉编译产出 Linux/macOS/Windows 单文件二进制。
 
 ### 1.3 非目标（本期不做）
 
+- **不执行任何写操作**（INSERT/UPDATE/DELETE/DDL、Redis 写命令等）。
 - 不做交互式 shell / REPL。
 - 不做 MCP Server（明确采用纯 CLI 调用模式）。
 - 不做连接池复用（进程短生命周期，每次调用新建连接）。
-- 不做复杂 SQL 解析器（只读校验采用首关键字 + 简单规则）。
-- 不做结果流式输出（首期全量读入后截断）。
+- 不做完整 SQL 解析器（只读校验采用首关键字 + 简单规则）。
+- 不做结果流式输出（最多保留 `--max-rows` 行）。
 
 ---
 
@@ -49,15 +60,16 @@ AI Agent 需要一种**统一、可预测、机器可消费**的方式连接多�
 
 | 维度 | 说明 |
 | :--- | :--- |
-| 驱动生态 | MySQL（`go-sql-driver/mysql`）、PostgreSQL（`pgx`）、Redis（`go-redis`）均为事实标准，成熟稳定。 |
-| 统一抽象 | SQL 双后端共享 `database/sql` 心智模型，易于抽象统一 `Driver` 接口。 |
+| 驱动生态 | MySQL（`go-sql-driver/mysql`）、PostgreSQL（`pgx`）、Redis（`go-redis`）、SQLite（`modernc.org/sqlite`）成熟稳定。 |
+| 统一抽象 | SQL 后端共享 `database/sql` 心智模型，易于统一 `Driver` 接口。 |
+| 纯 Go 依赖 | SQLite 使用 `modernc.org/sqlite`，不需要 CGO，交叉编译简单。 |
 | 进程模型 | Agent 每次调用启动新进程，短生命周期，无长运行 GC 顾虑。 |
-| 交叉编译 | `GOOS/GOARCH` 一行命令产出三平台静态二进制，CI 简单。 |
-| 开发效率 | 逻辑为“解析参数 → 建连 → 执行 → 序列化”，Go 直白、迭代快。 |
+| 交叉编译 | `GOOS/GOARCH` 一行命令产出三平台静态二进制。 |
+| 开发效率 | 逻辑为“解析参数 → 建连 → 加固会话 → 执行 → 序列化”，Go 直白、迭代快。 |
 
 ### 2.3 为什么不选 Rust
 
-Rust 同样可行，但三个后端对应 `mysql` / `postgres` / `redis` 三套异构 trait，抽象成本高；本工具为 I/O 密集型短进程，Rust 的性能与确定性内存优势回报不成比例。除非后续对二进制体积、启动延迟有量化极致要求，否则不切换。
+Rust 同样可行，但四个后端对应多套异构 trait，抽象成本高；本工具为 I/O 密集型短进程，Rust 的性能与确定性内存优势回报不成比例。除非后续对二进制体积、启动延迟有量化极致要求，否则不切换。
 
 ---
 
@@ -72,34 +84,41 @@ dbcli --type pgsql --host 127.0.0.1 --port 5432 --user postgres --pwd *** --data
 
 # Redis
 dbcli --type redis --host 127.0.0.1 --port 6379 --pwd *** --db 0 --query "HGETALL user:1"
+
+# SQLite（host/port/user/pwd 忽略）
+dbcli --type sqlite --database ./app.db --query "select * from users limit 10"
 ```
 
 ### 3.2 参数表
 
 | 参数 | 别名 | 必填 | 默认 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `--type` | `-t` | 是 | — | `mysql` / `pgsql`（接受 `postgres` 别名）/ `redis` |
-| `--host` | `-H` | 是 | — | 主机名或 IP |
-| `--port` | `-P` | 否 | 按 type 回填：3306 / 5432 / 6379 | 端口 |
-| `--user` | `-u` | 否 | Redis 为 `default` | 用户名 |
+| `--type` | `-t` | 是 | — | `mysql` / `pgsql`（别名 `postgres`、`postgresql`） / `redis` / `sqlite` |
+| `--host` | `-H` | 除 sqlite 外必填 | — | 主机名或 IP；sqlite 忽略 |
+| `--port` | `-P` | 否 | 按 type 回填：3306 / 5432 / 6379 | 端口；sqlite 忽略 |
+| `--user` | `-u` | 否 | Redis 为 `default` | 用户名；sqlite 忽略 |
 | `--pwd` | — | 否 | — | 密码，**不推荐**；优先 env/file/stdin |
-| `--database` | `-d` | 否 | — | MySQL / PostgreSQL 库名 |
+| `--pwd-file` | — | 否 | — | 从文件读取密码（去除末尾换行） |
+| `--database` | `-d` | sqlite 必填 | — | MySQL / PostgreSQL 库名；SQLite 数据库文件路径 |
 | `--db` | — | 否 | `0` | Redis 逻辑库编号 |
-| `--query` | `-q` | 是 | — | SQL 类为 SQL；Redis 为命令字符串 |
-| `--sql` | — | 否 | — | `--query` 的别名，贴合直觉 |
+| `--query` | `-q` | 是 | — | SQL 类为 SQL；Redis 为命令字符串；仅允许读操作 |
+| `--sql` | — | 否 | — | `--query` 的别名，不可与 `--query` 同时出现 |
 | `--format` | — | 否 | `json` | `json` / `table` |
-| `--max-rows` | — | 否 | `1000` | 结果行数上限 |
-| `--timeout` | — | 否 | `30` | 秒 |
-| `--read-only` | — | 否 | `false`（文档强推开启） | 只读白名单校验 |
+| `--max-rows` | — | 否 | `1000` | 结果行数上限，范围 **1–10000** |
+| `--timeout` | — | 否 | `30` | 超时秒数，范围 **1–300** |
+| `--read-only` | — | 否 | `true` | **始终启用**，仅为兼容旧调用保留；传 `false` 也不会放开写权限 |
 | `--help` | `-h` | 否 | — | 输出帮助；stdout 非 TTY 时自动输出 JSON 版；退出码 0 |
-| `--schema` | — | 否 | — | 输出机器可读的能力描述后退出 |
+| `--schema` | — | 否 | — | 输出机器可读的能力描述后退出；退出码 0 |
 
 ### 3.3 参数解析规则
 
 - **先解析 `--type`，再回填 `--port` / `--user` 默认值**，不依赖 flag 库静态默认值（解析顺序不确定）。
+- `--host` 对 `mysql` / `pgsql` / `redis` 必填；`sqlite` 不需要，忽略该参数。
+- `--database` 对 `sqlite` 必填，作为数据库文件路径。
 - `--sql` 与 `--query` 同时出现时报 `INVALID_ARGS`。
-- `--pwd` 优先级：`--pwd` > `DBCLI_PWD` 环境变量 > `--pwd-file` > `--pwd -`（stdin）。文档标注 `--pwd` 为不推荐。
+- 密码优先级：`--pwd` > `DBCLI_PWD` 环境变量 > `--pwd-file` > `--pwd -`（stdin）。
 - `--help` / `--schema` 命中时**短路**，不校验其余必填参数，直接输出并退出 0。
+- `--max-rows` / `--timeout` 超出范围立即返回 `INVALID_ARGS`（退出码 2），不建立连接。
 
 ### 3.4 `--help` 行为
 
@@ -122,72 +141,80 @@ Agent 天然走非 TTY 路径，自动拿到机器可读的 help；人类调试�
 ```json
 {
   "name": "dbcli",
-  "version": "0.2.0",
-  "description": "Universal database query CLI for AI agents. Supports MySQL, PostgreSQL, Redis.",
-  "usage": "dbcli --type <type> --host <host> [--port <port>] [--user <user>] [--pwd <pwd>] --query <query>",
+  "version": "0.3.0",
+  "description": "Universal database query CLI for AI agents. Supports MySQL, PostgreSQL, Redis, SQLite.",
+  "usage": "dbcli --type <type> [--host <host>] [--port <port>] [--user <user>] [--pwd <pwd>] [--database <db>] --query <query>",
   "args": [
-    {"name": "type", "alias": "-t", "required": true, "type": "enum", "enum": ["mysql", "pgsql", "redis"], "description": "Database type"},
-    {"name": "host", "alias": "-H", "required": true, "type": "string", "description": "Hostname or IP"},
-    {"name": "port", "alias": "-P", "required": false, "type": "int", "default_by_type": {"mysql": 3306, "pgsql": 5432, "redis": 6379}, "description": "Port"},
-    {"name": "user", "alias": "-u", "required": false, "type": "string", "default_by_type": {"redis": "default"}, "description": "Username"},
+    {"name": "type", "alias": "-t", "required": true, "type": "enum", "enum": ["mysql", "pgsql", "redis", "sqlite"], "description": "Database type (postgres is accepted as alias of pgsql)"},
+    {"name": "host", "alias": "-H", "required": false, "type": "string", "description": "Hostname or IP (required for mysql/pgsql/redis, ignored for sqlite)"},
+    {"name": "port", "alias": "-P", "required": false, "type": "int", "default_by_type": {"mysql": 3306, "pgsql": 5432, "redis": 6379}, "description": "Port (not used for sqlite)"},
+    {"name": "user", "alias": "-u", "required": false, "type": "string", "default_by_type": {"redis": "default"}, "description": "Username (not used for sqlite)"},
     {"name": "pwd", "required": false, "type": "string", "description": "Password. NOT RECOMMENDED. Prefer DBCLI_PWD env or --pwd-file or --pwd -"},
-    {"name": "database", "alias": "-d", "required": false, "type": "string", "description": "Database name (MySQL/PostgreSQL only)"},
+    {"name": "pwd-file", "required": false, "type": "string", "description": "Read password from file (trailing newline stripped)"},
+    {"name": "database", "alias": "-d", "required": false, "type": "string", "description": "Database name (MySQL/PostgreSQL) or SQLite database file path (required for sqlite)"},
     {"name": "db", "required": false, "type": "int", "default": 0, "description": "Redis logical DB index"},
-    {"name": "query", "alias": "-q", "required": true, "type": "string", "description": "SQL statement (mysql/pgsql) or Redis command (redis)"},
+    {"name": "query", "alias": "-q", "required": true, "type": "string", "description": "SQL statement (mysql/pgsql/sqlite) or Redis read command (redis); must be read-only"},
     {"name": "sql", "required": false, "type": "string", "description": "Alias of --query"},
     {"name": "format", "required": false, "type": "enum", "enum": ["json", "table"], "default": "json", "description": "Output format"},
-    {"name": "max-rows", "required": false, "type": "int", "default": 1000, "description": "Max rows to return"},
-    {"name": "timeout", "required": false, "type": "int", "default": 30, "description": "Timeout in seconds"},
-    {"name": "read-only", "required": false, "type": "bool", "default": false, "description": "Enforce read-only whitelist (recommended)"},
+    {"name": "max-rows", "required": false, "type": "int", "default": 1000, "description": "Max rows to return (1-10000)"},
+    {"name": "timeout", "required": false, "type": "int", "default": 30, "description": "Timeout in seconds (1-300)"},
+    {"name": "read-only", "required": false, "type": "bool", "default": true, "description": "Always enforced (kept for compatibility); write statements return QUERY_DENIED with error.manual_sql"},
     {"name": "help", "alias": "-h", "required": false, "type": "bool", "default": false, "description": "Print help. JSON when stdout is not a TTY"},
     {"name": "schema", "required": false, "type": "bool", "default": false, "description": "Print machine-readable schema and exit"}
   ],
   "examples": [
     {"description": "MySQL: query current time", "cmd": "dbcli --type mysql --host 127.0.0.1 --port 3306 --user root --pwd $DBCLI_PWD --database app --query \"select now()\""},
     {"description": "PostgreSQL: query current time", "cmd": "dbcli --type pgsql --host 127.0.0.1 --port 5432 --user postgres --pwd $DBCLI_PWD --database app --query \"select now()\""},
-    {"description": "Redis: read a hash", "cmd": "dbcli --type redis --host 127.0.0.1 --port 6379 --pwd $DBCLI_PWD --db 0 --query \"HGETALL user:1\""}
+    {"description": "Redis: read a hash", "cmd": "dbcli --type redis --host 127.0.0.1 --port 6379 --pwd $DBCLI_PWD --db 0 --query \"HGETALL user:1\""},
+    {"description": "SQLite: query current time", "cmd": "dbcli --type sqlite --database ./app.db --query \"select datetime('now')\""}
   ],
   "output_schema": {
     "success_sql": {"ok": true, "type": "mysql", "columns": ["..."], "rows": [["..."]], "row_count": 1, "truncated": false, "elapsed_ms": 3},
-    "success_redis": {"ok": true, "type": "redis", "result": "any", "elapsed_ms": 1},
-    "error": {"ok": false, "error": {"code": "CONN_REFUSED", "message": "...", "suggestion": "..."}}
+    "success_redis": {"ok": true, "type": "redis", "result": "any", "truncated": false, "elapsed_ms": 1},
+    "error": {"ok": false, "error": {"code": "CONN_REFUSED", "message": "...", "suggestion": "..."}},
+    "write_denied": {"ok": false, "error": {"code": "QUERY_DENIED", "message": "...", "suggestion": "...", "manual_sql": "UPDATE ..."}}
   },
   "error_codes": ["INVALID_ARGS", "CONN_REFUSED", "CONN_TIMEOUT", "AUTH_FAILED", "QUERY_SYNTAX", "QUERY_DENIED", "QUERY_TIMEOUT", "ROW_LIMIT", "INTERNAL"],
   "exit_codes": {"0": "success", "1": "business error", "2": "invalid args"}
 }
 ```
 
-关键点：**`--help` 的 JSON 已包含 `output_schema` 和 `error_codes`**——Agent 读一次 help，就同时知道了「怎么调」和「返回长什么样、错了怎么认」。
+关键点：
+
+- **`--help` 的 JSON 已包含 `output_schema` 和 `error_codes`**——Agent 读一次 help，就同时知道了「怎么调」「返回长什么样」「错了怎么认」。
+- `write_denied` 样例明确告诉 Agent：写操作不会执行，应读取 `error.manual_sql` 并提示用户手动执行。
 
 #### 3.4.3 文本版 `--help` 内容
 
 即使人类友好的文本版，也按 Agent 能理解的方式组织，不写散文：
 
 ```
-dbcli v0.2.0 — Universal database query CLI for AI agents
+dbcli v0.3.0 — Universal database query CLI for AI agents
 
 USAGE
-  dbcli --type <type> --host <host> [--port <port>] [--user <user>] [--pwd <pwd>] --query <query>
+  dbcli --type <type> [--host <host>] [--port <port>] [--user <user>] [--pwd <pwd>] [--database <db>] --query <query>
 
 TYPES
   mysql     MySQL         default port 3306
   pgsql     PostgreSQL    default port 5432  (alias: postgres)
   redis     Redis         default port 6379
+  sqlite    SQLite        file-based, no host/port; use --database <file>
 
 ARGS
-  -t, --type       enum     required   mysql | pgsql | redis
-  -H, --host       string   required   hostname or IP
-  -P, --port       int      optional   default per type (3306/5432/6379)
-  -u, --user       string   optional   redis default: "default"
+  -t, --type       enum     required   mysql | pgsql | redis | sqlite
+  -H, --host       string   optional   required for mysql/pgsql/redis; ignored for sqlite
+  -P, --port       int      optional   default per type (3306/5432/6379); ignored for sqlite
+  -u, --user       string   optional   redis default: "default"; ignored for sqlite
       --pwd        string   optional   NOT RECOMMENDED; prefer DBCLI_PWD / --pwd-file / --pwd -
-  -d, --database   string   optional   MySQL/PostgreSQL only
+      --pwd-file   string   optional   read password from file
+  -d, --database   string   optional   MySQL/PostgreSQL database name, or SQLite file path (required for sqlite)
       --db         int      optional   redis logical DB, default 0
-  -q, --query      string   required   SQL or Redis command
+  -q, --query      string   required   SQL (read-only) or Redis read command
       --sql        string   optional   alias of --query
       --format     enum     optional   json (default) | table
-      --max-rows   int      optional   default 1000
-      --timeout    int      optional   seconds, default 30
-      --read-only  bool     optional   enforce read-only whitelist (recommended)
+      --max-rows   int      optional   default 1000, max 10000
+      --timeout    int      optional   seconds, default 30, max 300
+      --read-only  bool     optional   always enforced; kept for compatibility
   -h, --help       bool     optional   print help (JSON when not a TTY)
       --schema     bool     optional   print machine-readable schema and exit
 
@@ -195,11 +222,14 @@ EXAMPLES
   MySQL:  dbcli -t mysql  -H 127.0.0.1 -P 3306 -u root     --pwd $DBCLI_PWD -d app -q "select now()"
   PgSQL:  dbcli -t pgsql  -H 127.0.0.1 -P 5432 -u postgres --pwd $DBCLI_PWD -d app -q "select now()"
   Redis:  dbcli -t redis  -H 127.0.0.1 -P 6379              --pwd $DBCLI_PWD --db 0 -q "HGETALL user:1"
+  SQLite: dbcli -t sqlite --database ./app.db -q "select datetime('now')"
 
 OUTPUT (default JSON)
   success (sql):   {"ok":true,"type":"mysql","columns":[...],"rows":[[...]],"row_count":1,"truncated":false,"elapsed_ms":3}
-  success (redis): {"ok":true,"type":"redis","result":...,"elapsed_ms":1}
+  success (redis): {"ok":true,"type":"redis","result":...,"truncated":false,"elapsed_ms":1}
   error:           {"ok":false,"error":{"code":"CONN_REFUSED","message":"...","suggestion":"..."}}
+  write denied:    {"ok":false,"error":{"code":"QUERY_DENIED","message":"...","suggestion":"...","manual_sql":"UPDATE ..."}}
+                   dbcli never executes writes; show manual_sql to the user instead.
 
 ERROR CODES
   INVALID_ARGS  CONN_REFUSED  CONN_TIMEOUT  AUTH_FAILED  QUERY_SYNTAX
@@ -236,17 +266,21 @@ Run `dbcli --schema` for a strict machine-readable contract.
 ```json
 {
   "name": "dbcli",
-  "version": "0.2.0",
-  "types": ["mysql", "pgsql", "redis"],
+  "version": "0.3.0",
+  "types": ["mysql", "pgsql", "redis", "sqlite"],
   "args": [
-    {"name": "type", "required": true, "enum": ["mysql", "pgsql", "redis"]},
-    {"name": "host", "required": true},
+    {"name": "type", "required": true, "enum": ["mysql", "pgsql", "redis", "sqlite"]},
+    {"name": "host", "required": false},
+    {"name": "database", "required": false},
     {"name": "query", "required": true}
   ],
   "output_format": "json",
-  "error_codes": ["INVALID_ARGS", "CONN_REFUSED", "AUTH_FAILED", "QUERY_SYNTAX", "QUERY_DENIED", "QUERY_TIMEOUT", "ROW_LIMIT", "INTERNAL"]
+  "error_codes": ["INVALID_ARGS", "CONN_REFUSED", "CONN_TIMEOUT", "AUTH_FAILED", "QUERY_SYNTAX", "QUERY_DENIED", "QUERY_TIMEOUT", "ROW_LIMIT", "INTERNAL"],
+  "exit_codes": {"0": "success", "1": "business error", "2": "invalid args"}
 }
 ```
+
+实际输出中 `args` 会包含完整字段（`alias` / `type` / `enum` / `default` / `default_by_type` / `description`），与 `--help` 同源。
 
 ---
 
@@ -261,17 +295,23 @@ Run `dbcli --schema` for a strict machine-readable contract.
 
 ### 4.2 成功（SQL 类）
 
+适用于 `mysql` / `pgsql` / `sqlite`：
+
 ```json
 {
   "ok": true,
-  "type": "mysql",
-  "columns": ["now()"],
-  "rows": [["2026-11-29 10:00:00"]],
+  "type": "sqlite",
+  "columns": ["id", "name"],
+  "rows": [[1, "alice"]],
   "row_count": 1,
   "truncated": false,
   "elapsed_ms": 3
 }
 ```
+
+- `NULL` 输出为 JSON `null`；`[]byte` 转字符串；时间统一格式化为 `YYYY-MM-DD HH:MM:SS`。
+- `row_count` 为实际返回行数；`truncated=true` 表示还有更多行未返回。
+- `elapsed_ms` 包含建连与执行的总耗时。
 
 ### 4.3 成功（Redis）
 
@@ -282,13 +322,38 @@ Redis 返回值形态异构（string / array / integer / null），**不套 colu
   "ok": true,
   "type": "redis",
   "result": {"field1": "v1", "field2": "v2"},
+  "truncated": false,
   "elapsed_ms": 1
 }
 ```
 
-`result` 的类型与 Redis 协议返回一致，Agent 按命令语义解析。
+- `HGETALL` 的平铺数组会转换为对象。
+- 数组型结果超过 `--max-rows` 时截断，`truncated=true`；`HGETALL` 以 field/value 对计数。
+- 其余类型与 Redis 协议返回一致，Agent 按命令语义解析。
 
-### 4.4 失败（统一结构）
+### 4.4 写操作被拒绝（关键流程）
+
+写语句**不会建立连接、不会执行**。返回 `QUERY_DENIED`，并附带原语句 `manual_sql`：
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "QUERY_DENIED",
+    "message": "statement UPDATE is not allowed in read-only mode (allowed: SELECT, SHOW, DESCRIBE, EXPLAIN, WITH)",
+    "suggestion": "dbcli 为只读工具，已阻止修改数据；请将 error.manual_sql 交给用户手动执行",
+    "manual_sql": "UPDATE users SET name = 'x' WHERE id = 1"
+  }
+}
+```
+
+Agent 行为约定：
+
+1. 不要重试该语句或尝试绕过只读限制；
+2. 将 `manual_sql` 展示给用户，由用户自行在数据库客户端执行；
+3. 如需确认影响范围，可先执行对应的 `SELECT` 查询。
+
+### 4.5 失败（统一结构）
 
 ```json
 {
@@ -301,63 +366,213 @@ Redis 返回值形态异构（string / array / integer / null），**不套 colu
 }
 ```
 
-### 4.5 错误码表
+### 4.6 错误码表
 
 | code | 含义 | 典型触发 |
 | :--- | :--- | :--- |
-| `INVALID_ARGS` | 参数缺失/非法 | type 不认识、`--sql` 与 `--query` 同现 |
-| `CONN_REFUSED` | 连接被拒 | 端口未监听 |
+| `INVALID_ARGS` | 参数缺失/非法 | type 不认识、`--sql` 与 `--query` 同现、行数/超时越界、sqlite 缺 `--database` |
+| `CONN_REFUSED` | 连接被拒 | 端口未监听、域名解析失败 |
 | `CONN_TIMEOUT` | 连接超时 | 网络不通 / 防火墙 |
 | `AUTH_FAILED` | 认证失败 | 用户名密码错误 |
-| `QUERY_SYNTAX` | 查询语法错误 | SQL 解析失败 |
-| `QUERY_DENIED` | 只读模式拒绝 | 写操作 |
-| `QUERY_TIMEOUT` | 查询超时 | 超过 `--timeout` |
-| `ROW_LIMIT` | 结果被截断 | 超过 `--max-rows`（`ok` 仍为 `true`，`truncated: true`） |
+| `QUERY_SYNTAX` | 查询语法错误 | SQL 解析失败、表/列不存在、Redis 未知命令 |
+| `QUERY_DENIED` | 写操作被拒 / 权限不足 | 写语句、只读会话拒绝、账号无权限 |
+| `QUERY_TIMEOUT` | 查询超时 | 超过 `--timeout`、SQLite busy/locked |
+| `ROW_LIMIT` | 结果被截断 | 超过 `--max-rows`（`ok` 仍为 `true`，`truncated: true`，不是错误） |
 | `INTERNAL` | 兜底 | 未分类错误 |
 
-### 4.6 退出码
+### 4.7 退出码
 
 | 退出码 | 含义 |
 | :--- | :--- |
 | `0` | 成功（含 `ROW_LIMIT` 截断、`--help`、`--schema`） |
-| `1` | 业务错误（连接、查询、权限等） |
+| `1` | 业务错误（连接、查询、权限、写操作被拒等） |
 | `2` | 参数错误（`INVALID_ARGS`） |
 
 Agent 可据退出码做粗粒度分流，再读 JSON `error.code` 做精细处理。
 
 ---
 
-## 5. 代码架构
+## 5. 只读与安全边界
 
-### 5.1 目录结构
+Agent 场景下 CLI 输入视为不可信。`dbcli` **始终只读**，没有绕过开关。
+
+### 5.1 强制只读
+
+- 无论是否传 `--read-only`，也无论传 `--read-only=false`，配置层始终将 `ReadOnly` 置为 `true`。
+- 写语句在**连接数据库之前**被拒绝，避免任何副作用与连接开销。
+- 拒绝时返回 `QUERY_DENIED` + `error.manual_sql`。
+
+### 5.2 SQL 只读白名单
+
+首关键字仅允许：`SELECT`、`SHOW`、`DESCRIBE`/`DESC`、`EXPLAIN`、`WITH`。
+
+在首关键字判断之外，还会：
+
+| 规则 | 说明 |
+| :--- | :--- |
+| 多语句 | 查询中只要含 `;` 即拒绝（防止 `select 1; drop table t`） |
+| `WITH` 语句体 | 扫描 `INSERT/UPDATE/DELETE/MERGE/REPLACE/CREATE/DROP/ALTER/TRUNCATE/GRANT/REVOKE/CALL/SET/LOCK/COPY/VACUUM/REINDEX/ATTACH/DETACH/EXECUTE/EXEC` |
+| `EXPLAIN` 语句体 | 同样扫描上述写关键字（防止 `EXPLAIN ANALYZE DELETE ...` 实际执行写入） |
+| 加锁读 | 拒绝 `FOR UPDATE`、`FOR SHARE`、`LOCK IN SHARE MODE`，避免长时间持锁/死锁 |
+| 导出文件 | 拒绝 `SELECT ... INTO OUTFILE` / `INTO DUMPFILE` |
+
+> 关键字规则为“尽力而为”，可能误判/漏判；因此各后端还叠加会话级只读（见 5.4）。
+
+### 5.3 Redis 只读白名单
+
+允许的读命令（大小写不敏感）：
+
+- 字符串：`GET`、`MGET`、`STRLEN`、`GETRANGE`
+- 通用：`EXISTS`、`TYPE`、`TTL`、`PTTL`、`SCAN`、`RANDOMKEY`、`DBSIZE`、`PING`、`ECHO`、`INFO`、`TIME`、`MEMORY`
+- Hash：`HGET`、`HMGET`、`HGETALL`、`HKEYS`、`HVALS`、`HLEN`、`HEXISTS`、`HSCAN`
+- List：`LLEN`、`LRANGE`、`LINDEX`
+- Set：`SMEMBERS`、`SISMEMBER`、`SCARD`、`SSCAN`
+- ZSet：`ZRANGE`、`ZREVRANGE`、`ZRANGEBYSCORE`、`ZSCORE`、`ZCARD`、`ZCOUNT`、`ZSCAN`
+- Stream：`XLEN`、`XRANGE`、`XREVRANGE`
+
+明确拒绝：`SET`、`DEL`、`HSET`、`LPUSH`、`SADD`、`FLUSHALL`、`EVAL`、`CONFIG` 等所有写/管理命令，以及 `KEYS`（大 keyspace 下 CPU 风险高，请用 `SCAN`）。
+
+### 5.4 会话级第二道防线
+
+| 类型 | 措施 |
+| :--- | :--- |
+| MySQL | `SET SESSION TRANSACTION READ ONLY`；`SET SESSION sql_select_limit = max-rows+1`；`SET SESSION MAX_EXECUTION_TIME = timeout_ms`（不支持的变量忽略） |
+| PostgreSQL | `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`；`SET statement_timeout = timeout_ms` |
+| SQLite | `PRAGMA query_only = ON`；`PRAGMA busy_timeout = timeout_ms`；只读模式不创建新文件 |
+| Redis | 命令白名单；RESP2；数组结果截断 |
+
+SQL 后端统一 `SetMaxOpenConns(1)` / `SetMaxIdleConns(1)`，确保会话级设置作用于执行查询的连接。
+
+### 5.5 防失控：行数与超时
+
+| 控制项 | 默认 | 上限 | 实现 |
+| :--- | :--- | :--- | :--- |
+| `--max-rows` | 1000 | 10000 | 读取到上限即停止；MySQL 额外用 `sql_select_limit` 服务端限制；Redis 数组截断 |
+| `--timeout` | 30s | 300s | `context.WithTimeout` + 驱动连接/读写超时 + 服务端 `statement_timeout` / `MAX_EXECUTION_TIME` |
+
+- 超过 `--max-rows`：`ok=true`、`truncated=true`、退出码 0。
+- 超时：`QUERY_TIMEOUT`（执行阶段）或 `CONN_TIMEOUT`（建连阶段），退出码 1。
+- SQLite 额外设置 `busy_timeout`，数据库被占用时最多等待超时时间，避免无限阻塞。
+
+### 5.6 密码传递
+
+优先级：`--pwd` > `DBCLI_PWD` > `--pwd-file` > `--pwd -`（stdin）。
+
+```bash
+export DBCLI_PWD='secret'
+dbcli -t mysql -H 127.0.0.1 -u root -d app -q "select 1"
+
+echo 'secret' | dbcli -t mysql -H 127.0.0.1 -u root -d app -q "select 1" --pwd -
+```
+
+`--pwd` 会进入 shell history / 进程列表，生产环境不推荐。
+
+### 5.7 输入校验
+
+- `--type` 枚举校验（含 `postgres` / `postgresql` 别名归一为 `pgsql`）。
+- `--port` 范围 1–65535（sqlite 忽略）。
+- `--db` 非负。
+- `--max-rows` 1–10000；`--timeout` 1–300。
+- `--format` 仅 `json` / `table`。
+- sqlite 的 `--database` 必须存在且可访问（只读模式不自动建库）。
+- 非法输入一律 `INVALID_ARGS`，退出码 2。
+
+---
+
+## 6. 读取表结构
+
+只读模式下可以查询表结构，各数据库方式如下。
+
+### 6.1 MySQL
+
+```bash
+dbcli -t mysql -H 127.0.0.1 -u root -d app -q "show tables"
+dbcli -t mysql ... -q "describe users"
+dbcli -t mysql ... -q "show full columns from users"
+dbcli -t mysql ... -q "show create table users"
+dbcli -t mysql ... -q "show index from users"
+```
+
+### 6.2 PostgreSQL
+
+PG 没有 `DESCRIBE`，请使用系统表 SELECT：
+
+```bash
+dbcli -t pgsql ... -q "select column_name, data_type, is_nullable, column_default
+  from information_schema.columns
+  where table_schema='public' and table_name='users'
+  order by ordinal_position"
+
+dbcli -t pgsql ... -q "select indexname, indexdef from pg_indexes where tablename='users'"
+```
+
+### 6.3 SQLite
+
+`PRAGMA table_info(...)` 首关键字不在白名单中，会被拒绝；请使用等价的表值函数：
+
+```bash
+dbcli -t sqlite -d ./app.db -q "select name, type, [notnull], dflt_value, pk from pragma_table_info('users')"
+dbcli -t sqlite -d ./app.db -q "select * from pragma_index_list('users')"
+dbcli -t sqlite -d ./app.db -q "select * from pragma_index_info('idx_users_name')"
+dbcli -t sqlite -d ./app.db -q "select * from pragma_foreign_key_list('users')"
+dbcli -t sqlite -d ./app.db -q "select name, type, sql from sqlite_master where type in ('table','index','view')"
+dbcli -t sqlite -d ./app.db -q "select sql from sqlite_master where type='table' and name='users'"
+```
+
+示例输出：
+
+```json
+{"ok":true,"type":"sqlite","columns":["name","type","notnull","dflt_value","pk"],
+ "rows":[["id","INTEGER",0,null,1],["name","TEXT",1,null,0],["age","INT",0,"0",0]],
+ "row_count":3,"truncated":false,"elapsed_ms":2}
+```
+
+### 6.4 Redis
+
+无表结构概念，可用：
+
+```bash
+dbcli -t redis ... -q "TYPE key"
+dbcli -t redis ... -q "SCAN 0 MATCH user:* COUNT 100"
+```
+
+---
+
+## 7. 代码架构
+
+### 7.1 目录结构
 
 ```
-dbcli/
+.
 ├── main.go
 ├── cmd/
-│   ├── root.go            # 参数解析、校验、按 type 分发
+│   ├── root.go            # 参数解析、校验、强制只读、按 type 分发
 │   └── help.go            # --help / --schema 输出（TTY 分流）
 ├── internal/
 │   ├── config/
-│   │   └── config.go      # 参数 → 规范化 Config
+│   │   └── config.go      # 参数 → 规范化 Config；上限常量
 │   ├── driver/
-│   │   ├── driver.go      # Driver 接口 + Result + 错误码
+│   │   ├── driver.go      # Driver 接口 + Result + CLIError
 │   │   ├── mysql.go
 │   │   ├── postgres.go
-│   │   └── redis.go
+│   │   ├── redis.go
+│   │   └── sqlite.go
 │   ├── output/
 │   │   ├── json.go
 │   │   └── table.go
 │   └── guard/
 │       └── readonly.go    # SQL / Redis 只读白名单
+├── db-cli.md
+├── README.md
+├── Makefile
 └── go.mod
 ```
 
-### 5.2 统一驱动接口
+### 7.2 统一驱动接口
 
 ```go
 type Driver interface {
-    Open(ctx context.Context, cfg Config) error
+    Open(ctx context.Context, cfg config.Config) error
     Exec(ctx context.Context, query string, maxRows int) (*Result, error)
     Close() error
 }
@@ -373,96 +588,120 @@ type Result struct {
 ```
 
 - `cmd` 层只依赖 `Driver` 接口。
-- MySQL 与 PostgreSQL 共享 `scanRows(*sql.Rows, maxRows int)`：用 `rows.Columns()` 取列名，`rows.Scan` 到 `[]any`，处理 `NULL`（`sql.NullString` / `*any`），`[]byte` 转 `string`。
-- Redis 独立实现 `Exec`，结果放入 `Result.Raw`。
+- MySQL、PostgreSQL、SQLite 共享 `scanRows(*sql.Rows, maxRows int)`：用 `rows.Columns()` 取列名，`rows.Scan` 到 `[]any`，处理 `NULL`（`*any`）、`[]byte`→`string`、`time.Time`→文本。
+- SQLite 使用 `modernc.org/sqlite`，纯 Go，无 CGO。
+- Redis 独立实现 `Exec`，结果放入 `Result.Raw`，数组按 `maxRows` 截断。
 
-### 5.3 错误映射
-
-驱动层返回带 `code` 的错误：
+### 7.3 错误映射
 
 ```go
 type CLIError struct {
     Code       string `json:"code"`
     Message    string `json:"message"`
     Suggestion string `json:"suggestion"`
+    ManualSQL  string `json:"manual_sql,omitempty"`
 }
 ```
 
-`cmd` 层统一捕获，输出 4.4 的 envelope，并按 4.5 映射退出码。
+- 驱动层返回带 `code` 的错误；`cmd` 层统一捕获并输出 envelope。
+- 写操作由 `guard` 产生 `QUERY_DENIED`，设置 `ManualSQL` 为原查询。
+- 退出码映射：`INVALID_ARGS → 2`，其余错误 → `1`，成功 → `0`。
 
-### 5.4 TTY 检测
+### 7.4 TTY 检测
 
-使用 `golang.org/x/term`（或 `os.Stdout.Stat()` 判断 `ModeCharDevice`）检测 stdout 是否为 TTY，仅影响 `--help` 的默认输出格式与 `--format` 缺省行为，不影响查询结果输出（查询结果**始终** JSON，除非显式 `--format table`）。
-
----
-
-## 6. 安全边界
-
-Agent 场景下 CLI 输入视为不可信，必须默认收紧：
-
-1. **只读白名单**
-   - SQL：仅允许 `SELECT`、`SHOW`、`DESCRIBE`、`EXPLAIN`、`WITH`（递归体不含 DML）。采用首关键字 + 简单规则判断，不追求完整 SQL 解析。
-   - Redis：仅允许 `GET`、`MGET`、`HGET`、`HGETALL`、`SCAN`、`KEYS`（慎）、`TTL`、`TYPE`、`EXISTS`、`PING` 等读命令；写命令（`SET`、`DEL`、`FLUSHALL` 等）默认拒绝，返回 `QUERY_DENIED`。
-2. **禁止多语句**：只读模式下拒绝含 `;` 的查询。
-3. **行数上限**：`--max-rows` 默认 1000，超出置 `truncated: true`，避免撑爆 Agent 上下文。
-4. **超时**：`--timeout` 默认 30s，通过 `context.WithTimeout` 传递到驱动层。
-5. **密码不落明文命令行**：优先 `DBCLI_PWD` / `--pwd-file` / `--pwd -`（stdin）；`--pwd` 保留但文档标注不推荐。
-6. **输入校验**：`--type` 枚举校验、`--port` 范围校验、`--db` 非负校验，非法即 `INVALID_ARGS`。
+使用 `os.Stdout.Stat()` 判断 `ModeCharDevice`，仅影响 `--help` 的默认输出格式；查询结果**始终** JSON，除非显式 `--format table`。
 
 ---
 
-## 7. 分阶段实施
+## 8. 测试
 
-| 阶段 | 内容 | 验收标准 |
+```bash
+go test ./... -count=1
+```
+
+覆盖范围：
+
+| 包 | 用例 |
+| :--- | :--- |
+| `internal/config` | sqlite 规范化、host/database 规则、端口默认值、行数/超时上限、`--sql` 冲突 |
+| `internal/driver` | SQLite CRUD/NULL/BLOB/截断、只读 `PRAGMA query_only`、打开错误；Redis 命令解析与结果截断 |
+| `internal/guard` | SQL 白名单、`WITH`/`EXPLAIN` 写操作、加锁读、多语句；Redis 读命令与 `KEYS` 拒绝 |
+| `cmd` | `--help`/`--schema`、SQLite 端到端、始终只读、`manual_sql`、退出码与错误码 |
+
+CLI 端到端测试通过驱动直接写入 fixture（测试代码内部），CLI 本身只执行 SELECT，确保“只读”行为被真实覆盖。
+
+---
+
+## 9. 实施阶段与状态
+
+| 阶段 | 内容 | 状态 |
 | :--- | :--- | :--- |
-| **P0 骨架** | `cmd` 参数解析、Config 规范化、错误码定义、JSON envelope、`--help` TTY 分流 | `--type 乱写` 返回 `INVALID_ARGS` 退出码 2；`--help` 在 TTY/非 TTY 下分别输出文本/JSON，退出码 0 |
-| **P1 MySQL** | mysql 驱动、共享 `scanRows`、`--query` 执行 | `select now()` 输出正确 JSON |
-| **P2 PostgreSQL** | 复用 `database/sql` 逻辑，处理占位符差异（`?` vs `$1`） | 同 P1 |
-| **P3 Redis** | `go-redis` 接入，`Result.Raw` 原样输出 | `PING`、`HGETALL` 正确 |
-| **P4 Agent 友好** | `--schema` 自描述、错误 suggestion、退出码、`--format table` | Agent 能读 `--schema` 构造调用 |
-| **P5 安全** | 只读白名单、密码安全传递、`--max-rows` / `--timeout` | 写操作被拒并返回 `QUERY_DENIED` |
-| **P6 分发** | `GOOS/GOARCH` 交叉编译脚本、GitHub Release | 三平台单文件二进制可用 |
-
-**推进策略**：P0 必须先打通 `--help`，因为它是 Agent 的入口，也是 P1 之后所有联调的基础；P0–P2 接着打通 SQL 双后端（共享代码最多，最快验证接口设计）；P3 Redis 因返回形态异构，会倒逼确认 `Result.Raw` 设计；P4–P5 在功能可用后补齐 Agent 契约与安全；P6 收尾分发。
+| **P0 骨架** | 参数解析、Config 规范化、错误码、JSON envelope、`--help` TTY 分流 | 已完成 |
+| **P1 MySQL** | mysql 驱动、共享 `scanRows` | 已完成 |
+| **P2 PostgreSQL** | pgx 驱动、复用 SQL 逻辑 | 已完成 |
+| **P3 Redis** | go-redis、`Result.Raw`、RESP2、结果截断 | 已完成 |
+| **P4 SQLite** | `modernc.org/sqlite`、文件路径、`query_only`、`busy_timeout` | 已完成 |
+| **P5 Agent 友好** | `--schema`、错误 suggestion、退出码、`--format table` | 已完成 |
+| **P6 强制只读** | 始终只读、`manual_sql`、`WITH`/`EXPLAIN`/加锁读加固 | 已完成 |
+| **P7 防失控** | 行数/超时硬上限、会话级只读与超时 | 已完成 |
+| **P8 分发** | Makefile 交叉编译、GitHub Actions CI | 已完成 |
 
 ---
 
-## 8. 风险与坑点
+## 10. 风险与坑点
 
 | 风险 | 说明 | 应对 |
 | :--- | :--- | :--- |
-| 参数默认值顺序 | `--port` 依赖 `--type`，flag 库默认值静态 | 先解析 type，再回填默认值 |
-| SQL 占位符差异 | MySQL `?`，PostgreSQL `$1` | 驱动层各自处理，接口不暴露占位符细节 |
-| `NULL` 扫描 | `database/sql` Scan 到 `any` 需处理 NULL | 共享 `scanRows` 统一用 `*any` / `sql.NullString` |
-| Redis 返回异构 | 强套 columns/rows 丢信息 | 用 `Result.Raw` 原样保留协议类型 |
-| 只读校验误判 | 简单关键字规则可能漏判/误判 | 文档说明为“尽力而为”，高风险场景建议数据库侧只读账号兜底 |
+| 关键字规则误判/漏判 | 简单规则无法覆盖所有 SQL 语法（如函数内写操作） | 会话级只读兜底；文档明确“尽力而为”；高风险环境使用只读账号 |
+| `EXPLAIN ANALYZE` 执行写入 | PostgreSQL 的 `EXPLAIN ANALYZE` 会真正执行语句 | 对 `EXPLAIN` 与 `WITH` 语句体做写关键字扫描 |
+| 加锁读导致死锁 | `SELECT ... FOR UPDATE` 长时间持锁 | 白名单拒绝所有加锁读 |
+| MySQL 会话变量兼容性 | `MAX_EXECUTION_TIME` 在 MariaDB 不存在 | 设置失败即忽略；`--timeout` 仍通过 context 与读写超时生效 |
+| 服务端行数限制差异 | PostgreSQL 无 `sql_select_limit` | 客户端读取到上限即停止并关闭结果集 |
+| Redis 大 key | 单次 `GET` 可能返回巨大字符串 | 仅对数组结果做行数截断；超大单值需用户自行控制查询 |
+| SQLite 文件被创建 | 只读模式打开不存在的路径可能生成空库 | 打开前 `os.Stat` 校验，不存在直接 `INVALID_ARGS` |
+| `--help` 格式不一致 | TTY 与非 TTY 输出不同 | 文档明确分流规则；`--format` 可强制覆盖 |
 | 密码泄露 | `--pwd` 进入 shell history / `ps` | 优先 env/file/stdin，`--pwd` 标注不推荐 |
-| 大结果集 | 一次查询返回海量数据 | `--max-rows` 截断 + `truncated` 标记 |
-| `--help` 格式不一致 | TTY 与非 TTY 输出不同，Agent 误判 | 文档明确分流规则；`--format` 可强制覆盖；JSON 版字段与 `--schema` 保持同源 |
+| 大结果集 | 一次查询返回海量数据 | `--max-rows` 截断 + `truncated`；上限 10000 |
+| 长查询占用 CPU | 复杂查询或全表扫描 | `--timeout` 上限 300s；服务端 statement timeout |
 
 ---
 
-## 9. 验收清单
+## 11. 验收清单
 
-- [ ] `dbcli --help` 在 TTY 下输出文本帮助，退出码 0。
-- [ ] `dbcli --help` 在非 TTY（管道/子进程）下输出 JSON 帮助，含 `args` / `examples` / `output_schema` / `error_codes` / `exit_codes`，退出码 0。
-- [ ] Agent 仅凭 `dbcli --help` 的 JSON 输出即可构造一次成功的 `select now()` 调用。
-- [ ] `dbcli --type mysql --host ... --query "select now()"` 返回 4.2 结构 JSON，退出码 0。
-- [ ] `dbcli --type pgsql --host ... --query "select now()"` 同上。
-- [ ] `dbcli --type redis --host ... --query "PING"` 返回 4.3 结构 JSON，退出码 0。
-- [ ] `--type` 非法返回 `INVALID_ARGS`，退出码 2。
-- [ ] 连接失败返回 `CONN_REFUSED` 且含 suggestion（suggestion 文案使用 `--host`）。
-- [ ] 只读模式下 `SET` / `INSERT` 返回 `QUERY_DENIED`。
-- [ ] 超过 `--max-rows` 时 `truncated: true`，退出码 0。
-- [ ] `--schema` 输出可被 Agent 解析的能力描述。
-- [ ] Linux / macOS / Windows 三平台二进制可运行。
+- [x] `dbcli --help` 在 TTY 下输出文本帮助，退出码 0。
+- [x] `dbcli --help` 在非 TTY（管道/子进程）下输出 JSON 帮助，含 `args` / `examples` / `output_schema` / `error_codes` / `exit_codes`，退出码 0。
+- [x] Agent 仅凭 `dbcli --help` 的 JSON 输出即可构造一次成功的 `select now()` 调用。
+- [x] `dbcli --type mysql --host ... --query "select now()"` 返回 4.2 结构 JSON，退出码 0。
+- [x] `dbcli --type pgsql --host ... --query "select now()"` 同上。
+- [x] `dbcli --type redis --host ... --query "PING"` 返回 4.3 结构 JSON，退出码 0。
+- [x] `dbcli --type sqlite --database ... --query "select 1"` 返回 4.2 结构 JSON，退出码 0。
+- [x] `--type` 非法返回 `INVALID_ARGS`，退出码 2。
+- [x] 连接失败返回 `CONN_REFUSED` 且含 suggestion（文案使用 `--host`）。
+- [x] 写操作（SQL 写语句、Redis 写命令）返回 `QUERY_DENIED`，且 `error.manual_sql` 为原语句，退出码 1。
+- [x] 传 `--read-only=false` 仍无法执行写操作，数据库数据不变。
+- [x] 超过 `--max-rows` 时 `truncated: true`，退出码 0；Redis 数组结果同样截断。
+- [x] `--max-rows` > 10000 或 `--timeout` > 300 返回 `INVALID_ARGS`，退出码 2。
+- [x] `--schema` 输出可被 Agent 解析的能力描述。
+- [x] 只读模式打开不存在的 SQLite 文件返回 `INVALID_ARGS`，且不创建文件。
+- [x] 单元测试与 CLI 端到端测试全部通过。
+- [x] Linux / macOS / Windows 三平台交叉编译通过。
 
 ---
 
-## 10. 后续可选演进（非本期）
+## 12. 后续可选演进（非本期）
 
+- 为 SQLite 放行结构相关只读 PRAGMA（`table_info`、`index_list`、`foreign_key_list` 等），同时继续拒绝 `PRAGMA ... = ...`。
 - 增加 `--output-file` 支持大结果落盘。
-- 增加 `--dry-run` 仅校验参数与只读规则不执行。
+- 增加 `--dry-run` 仅校验参数与只读规则，不建立连接。
 - 增加连接测试子命令 `dbcli ping`。
-- `--help` 增加 `--help --format md` 输出 Markdown 版，便于粘贴到 Agent prompt。
+- `--help` 增加 `--format md` 输出 Markdown 版，便于粘贴到 Agent prompt。
 - 视需求评估是否引入 MCP Server 模式（当前明确不做）。
+
+---
+
+## 13. 版本历史
+
+| 版本 | 变更 |
+| :--- | :--- |
+| v0.2 | 初版方案；MySQL / PostgreSQL / Redis；`--addr` 统一为 `--host`；设计 `--help` 分流 |
+| v0.3 | 新增 SQLite；只读改为强制；新增 `error.manual_sql`；新增行数/超时上限与会话级只读；Redis 结果截断 |

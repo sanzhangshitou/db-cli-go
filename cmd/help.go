@@ -9,7 +9,7 @@ import (
 )
 
 // Version is the CLI version reported by --help / --schema.
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 const usageLine = "dbcli --type <type> [--host <host>] [--port <port>] [--user <user>] [--pwd <pwd>] [--database <db>] --query <query>"
 
