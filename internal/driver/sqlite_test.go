@@ -145,6 +145,25 @@ func TestSQLiteReadOnly(t *testing.T) {
 	wantCLIError(t, err, CodeQueryDenied)
 }
 
+func TestSQLiteCloseReleasesFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.db")
+	d := &SQLite{}
+	if err := d.Open(context.Background(), sqliteTestConfig(path, false)); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := d.Exec(context.Background(), "create table t(id integer)", 10); err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	// On Windows an open SQLite handle prevents removal, so this verifies the
+	// connection was actually released.
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("database file still locked after Close: %v", err)
+	}
+}
+
 func TestSQLiteOpenErrors(t *testing.T) {
 	ctx := context.Background()
 

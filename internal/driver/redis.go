@@ -49,15 +49,29 @@ func (d *Redis) Open(ctx context.Context, cfg config.Config) error {
 	}
 
 	client := redis.NewClient(opts)
+	// Close the client if the connectivity check fails or panics.
+	ready := false
+	defer func() {
+		if !ready {
+			_ = client.Close()
+		}
+	}()
 	if err := client.Ping(ctx).Err(); err != nil {
-		_ = client.Close()
 		return classifyRedis(err, "open")
 	}
 	d.client = client
+	ready = true
 	return nil
 }
 
-func (d *Redis) Exec(ctx context.Context, query string, maxRows int) (*Result, error) {
+func (d *Redis) Exec(ctx context.Context, query string, maxRows int) (res *Result, err error) {
+	// Convert driver panics into structured errors.
+	defer func() {
+		if r := recover(); r != nil {
+			res, err = nil, panicError(r)
+		}
+	}()
+
 	args, err := splitCommand(query)
 	if err != nil {
 		return nil, New(CodeQuerySyntax, err.Error(), `--query 示例: "HGETALL user:1"`)

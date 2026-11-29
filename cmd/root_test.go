@@ -269,6 +269,27 @@ func TestRunSQLiteErrors(t *testing.T) {
 	}
 }
 
+func TestRecoverPanic(t *testing.T) {
+	var out bytes.Buffer
+	code := 0
+	func() {
+		defer recoverPanic(&out, &code)
+		panic("boom")
+	}()
+
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	var e cliErrorResult
+	decodeCLIJSON(t, out.String(), &e)
+	if e.OK || e.Error.Code != "INTERNAL" {
+		t.Fatalf("expected INTERNAL error, got %s", out.String())
+	}
+	if !strings.Contains(e.Error.Message, "boom") {
+		t.Fatalf("panic value missing from message: %s", out.String())
+	}
+}
+
 func TestRunHelpShortCircuitsInvalidArgs(t *testing.T) {
 	code, out := runCLI("--help", "--type", "oracle", "--database", "x")
 	if code != 0 {

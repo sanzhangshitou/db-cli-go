@@ -47,6 +47,11 @@ func New(code, message, suggestion string) *CLIError {
 	return &CLIError{Code: code, Message: message, Suggestion: suggestion}
 }
 
+// panicError converts an unexpected driver panic into a structured error.
+func panicError(r any) *CLIError {
+	return New(CodeInternal, fmt.Sprintf("driver panic: %v", r), "内部错误；请重试，若持续出现请反馈")
+}
+
 // Result is the unified query result.
 type Result struct {
 	Columns   []string `json:"columns,omitempty"`

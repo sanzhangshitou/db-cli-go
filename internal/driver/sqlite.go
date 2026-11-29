@@ -34,28 +34,43 @@ func (d *SQLite) Open(ctx context.Context, cfg config.Config) error {
 	if err != nil {
 		return New(CodeInternal, err.Error(), "")
 	}
+	// Close the pool if any step below fails or panics.
+	ready := false
+	defer func() {
+		if !ready {
+			_ = db.Close()
+		}
+	}()
+
 	// SQLite writes are serialized; a single connection also keeps the
 	// read-only PRAGMA effective for every query.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
 	if err := db.PingContext(ctx); err != nil {
-		_ = db.Close()
 		return classifySQLite(err)
 	}
 	// Bound lock waits so a busy database cannot hang the CLI.
 	_, _ = db.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", cfg.Timeout*1000))
 	if cfg.ReadOnly {
 		if _, err := db.ExecContext(ctx, "PRAGMA query_only = ON"); err != nil {
-			_ = db.Close()
 			return classifySQLite(err)
 		}
 	}
 	d.db = db
+	ready = true
 	return nil
 }
 
-func (d *SQLite) Exec(ctx context.Context, query string, maxRows int) (*Result, error) {
+func (d *SQLite) Exec(ctx context.Context, query string, maxRows int) (res *Result, err error) {
+	// Convert driver panics into structured errors; the deferred rows.Close
+	// below still runs before this handler.
+	defer func() {
+		if r := recover(); r != nil {
+			res, err = nil, panicError(r)
+		}
+	}()
+
 	rows, err := d.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, classifySQLite(err)

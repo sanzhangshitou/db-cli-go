@@ -41,11 +41,18 @@ func (d *Postgres) Open(ctx context.Context, cfg config.Config) error {
 	if err != nil {
 		return New(CodeInternal, err.Error(), "")
 	}
+	// Close the pool if any step below fails or panics.
+	ready := false
+	defer func() {
+		if !ready {
+			_ = db.Close()
+		}
+	}()
+
 	// Single connection keeps the session-level hardening below effective.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	if err := db.PingContext(ctx); err != nil {
-		_ = db.Close()
 		return classifyPostgres(err, "open")
 	}
 
@@ -55,10 +62,19 @@ func (d *Postgres) Open(ctx context.Context, cfg config.Config) error {
 	_, _ = db.ExecContext(ctx, fmt.Sprintf("SET statement_timeout = %d", cfg.Timeout*1000))
 
 	d.db = db
+	ready = true
 	return nil
 }
 
-func (d *Postgres) Exec(ctx context.Context, query string, maxRows int) (*Result, error) {
+func (d *Postgres) Exec(ctx context.Context, query string, maxRows int) (res *Result, err error) {
+	// Convert driver panics into structured errors; the deferred rows.Close
+	// below still runs before this handler.
+	defer func() {
+		if r := recover(); r != nil {
+			res, err = nil, panicError(r)
+		}
+	}()
+
 	rows, err := d.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, classifyPostgres(err, "exec")

@@ -17,7 +17,12 @@ import (
 )
 
 // Run executes the CLI and returns the process exit code.
-func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) (code int) {
+	// Last-resort guard: convert any unexpected panic into a structured error.
+	// Defers registered later (connection Close, context cancel) run first, so
+	// resources are released before this handler responds.
+	defer recoverPanic(stdout, &code)
+
 	fs := flag.NewFlagSet("dbcli", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
@@ -181,6 +186,16 @@ func resolvePassword(pwd, pwdFile string, stdin io.Reader) (string, error) {
 
 func fail(w io.Writer, e *driver.CLIError) {
 	output.Error(w, e)
+}
+
+// recoverPanic must be deferred directly so recover() takes effect.
+func recoverPanic(w io.Writer, code *int) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	output.Error(w, driver.New(driver.CodeInternal, fmt.Sprintf("internal panic: %v", r), "内部错误；请重试，若持续出现请反馈"))
+	*code = 1
 }
 
 func asCLIError(err error) *driver.CLIError {

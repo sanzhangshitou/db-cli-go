@@ -611,6 +611,14 @@ type CLIError struct {
 
 使用 `os.Stdout.Stat()` 判断 `ModeCharDevice`，仅影响 `--help` 的默认输出格式；查询结果**始终** JSON，除非显式 `--format table`。
 
+### 7.5 异常保护与资源释放
+
+- **结果集**：MySQL / PostgreSQL / SQLite 的 `Exec` 均 `defer rows.Close()`，成功、报错、截断、panic 任一路径都会释放结果集。
+- **驱动 panic**：四个驱动的 `Exec` 都通过 `defer recover()` 将意外 panic 转为 `INTERNAL` 结构化错误，避免 Agent 进程直接崩溃。
+- **顶层兜底**：`cmd.Run` 再 `defer recover()` 一次，覆盖参数解析、只读守卫、输出阶段的异常，并返回退出码 1。
+- **连接**：`Open` 成功后 `defer d.Close()`；`Open` 内部用 `ready` 标记，Ping / 会话加固 / PRAGMA 任一步失败或 panic 都会关闭已创建的连接池或 Redis 客户端。
+- **退出顺序**：`main` 只在 `Run` 返回后调用 `os.Exit`，保证所有 `defer` 已执行，连接先于进程退出被关闭。
+
 ---
 
 ## 8. 测试
@@ -683,6 +691,7 @@ CLI 端到端测试通过驱动直接写入 fixture（测试代码内部），CL
 - [x] `--max-rows` > 10000 或 `--timeout` > 300 返回 `INVALID_ARGS`，退出码 2。
 - [x] `--schema` 输出可被 Agent 解析的能力描述。
 - [x] 只读模式打开不存在的 SQLite 文件返回 `INVALID_ARGS`，且不创建文件。
+- [x] 查询执行中的 panic 被转换为 `INTERNAL`，且结果集与连接在返回前关闭。
 - [x] 单元测试与 CLI 端到端测试全部通过。
 - [x] Linux / macOS / Windows 三平台交叉编译通过。
 
