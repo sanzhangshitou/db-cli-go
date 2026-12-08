@@ -39,6 +39,23 @@ make vet     # go vet
 make dist    # 交叉编译 Linux/macOS/Windows
 ```
 
+## 发布
+
+推送标签即自动构建并发布到 GitHub Release（`.github/workflows/release.yml`）：
+
+```bash
+git tag v1.0.2
+git push origin v1.0.2
+```
+
+| 平台 | 附件 | 解压后 |
+| :--- | :--- | :--- |
+| Linux amd64 | `dbcli-linux-amd64-<tag>.tar.gz` | `dbcli` |
+| Linux arm64 | `dbcli-linux-arm64-<tag>.tar.gz` | `dbcli` |
+| Windows amd64 | `dbcli-windows-amd64-<tag>.zip` | `dbcli.exe` |
+
+附件同时包含 `README.md`、`LICENSE` 与 `checksums.txt`（SHA-256 校验和）。
+
 ## 快速开始
 
 ### 只读查询（默认）
