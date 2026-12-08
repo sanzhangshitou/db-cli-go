@@ -64,7 +64,10 @@ func (d *Postgres) Open(ctx context.Context, cfg config.Config) error {
 	}
 
 	// 会话级只读 + 语句超时（best-effort）。
-	_, _ = db.ExecContext(ctx, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+	// 默认只读；传 --allow-ops dml/ddl 后不再设置会话只读。
+	if cfg.ReadOnly {
+		_, _ = db.ExecContext(ctx, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+	}
 	_, _ = db.ExecContext(ctx, fmt.Sprintf("SET statement_timeout = %d", cfg.Timeout*1000))
 
 	d.db = db

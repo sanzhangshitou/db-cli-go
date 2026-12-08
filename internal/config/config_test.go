@@ -47,8 +47,98 @@ func TestNormalizeSQLite(t *testing.T) {
 		t.Fatalf("query = %q", cfg.Query)
 	}
 	if !cfg.ReadOnly {
-		t.Fatal("read-only must always be enabled")
+		t.Fatal("read-only must be enabled by default")
 	}
+}
+
+// TestNormalizeAllowOps 覆盖 --allow-ops 的默认值、类别解析与非法值。
+func TestNormalizeAllowOps(t *testing.T) {
+	t.Run("default read-only", func(t *testing.T) {
+		cfg, err := Normalize(validSQLiteOptions())
+		if err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		if !cfg.ReadOnly || len(cfg.AllowOps) != 0 {
+			t.Fatalf("expected read-only by default, got ReadOnly=%v AllowOps=%v", cfg.ReadOnly, cfg.AllowOps)
+		}
+	})
+
+	t.Run("dml enables writes", func(t *testing.T) {
+		opts := validSQLiteOptions()
+		opts.AllowOps = " DML , dml "
+		cfg, err := Normalize(opts)
+		if err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		if cfg.ReadOnly {
+			t.Fatal("ReadOnly should be false when dml is allowed")
+		}
+		if len(cfg.AllowOps) != 1 || cfg.AllowOps[0] != "dml" {
+			t.Fatalf("AllowOps = %v, want [dml]", cfg.AllowOps)
+		}
+	})
+
+	t.Run("dql only keeps sql read-only", func(t *testing.T) {
+		opts := validSQLiteOptions()
+		opts.AllowOps = "dql"
+		cfg, err := Normalize(opts)
+		if err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		if !cfg.ReadOnly {
+			t.Fatal("SQL session must stay read-only when only dql is allowed")
+		}
+	})
+
+	t.Run("dcl disables session read-only", func(t *testing.T) {
+		opts := validSQLiteOptions()
+		opts.AllowOps = "dcl"
+		cfg, err := Normalize(opts)
+		if err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		if cfg.ReadOnly {
+			t.Fatal("ReadOnly should be false when dcl is allowed")
+		}
+	})
+
+	t.Run("redis is always writable", func(t *testing.T) {
+		opts := validSQLiteOptions()
+		opts.Type = "redis"
+		opts.Database = ""
+		opts.Host = "127.0.0.1"
+		cfg, err := Normalize(opts)
+		if err != nil {
+			t.Fatalf("Normalize: %v", err)
+		}
+		if cfg.ReadOnly {
+			t.Fatal("redis must not be session read-only")
+		}
+	})
+
+	t.Run("redis no longer a valid class", func(t *testing.T) {
+		opts := validSQLiteOptions()
+		opts.AllowOps = "redis"
+		if _, err := Normalize(opts); err == nil || !strings.Contains(err.Error(), "--allow-ops") {
+			t.Fatalf("expected --allow-ops error for redis, got %v", err)
+		}
+	})
+
+	t.Run("invalid value", func(t *testing.T) {
+		opts := validSQLiteOptions()
+		opts.AllowOps = "dml,drop"
+		if _, err := Normalize(opts); err == nil || !strings.Contains(err.Error(), "--allow-ops") {
+			t.Fatalf("expected --allow-ops error, got %v", err)
+		}
+	})
+
+	t.Run("empty entry", func(t *testing.T) {
+		opts := validSQLiteOptions()
+		opts.AllowOps = "dml,,ddl"
+		if _, err := Normalize(opts); err == nil || !strings.Contains(err.Error(), "empty") {
+			t.Fatalf("expected empty value error, got %v", err)
+		}
+	})
 }
 
 func TestNormalizeSQLiteRequiresDatabase(t *testing.T) {

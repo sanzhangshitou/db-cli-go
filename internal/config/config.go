@@ -32,7 +32,11 @@ type Config struct {
 	Format   string
 	MaxRows  int
 	Timeout  int
+	// ReadOnly 为 true 时驱动会在会话层再设置只读限制。
+	// SQL 类型未传 --allow-ops（或仅传 dql）时为 true；Redis 恒为 false。
 	ReadOnly bool
+	// AllowOps 是规范化后的 --allow-ops 列表，取值 dql/dml/ddl/dcl/tcl/utility/all。
+	AllowOps []string
 }
 
 // Options 是命令行原始输入。
@@ -58,6 +62,8 @@ type Options struct {
 	Format   string
 	MaxRows  int
 	Timeout  int
+	// AllowOps 是 --allow-ops 的原始值，逗号分隔；空字符串表示只读。
+	AllowOps string
 }
 
 // Normalize 校验参数、应用按类型区分的默认值，返回规范化后的 Config。
@@ -148,6 +154,29 @@ func Normalize(o Options) (*Config, error) {
 		return nil, fmt.Errorf("--timeout must be between 1 and %d seconds, got %d", TimeoutLimit, o.Timeout)
 	}
 
+	allowOps, err := NormalizeAllowOps(o.AllowOps)
+	if err != nil {
+		return nil, err
+	}
+
+	// SQL 默认只读：只要允许了任意非 dql 类别，就关闭会话级只读。
+	// Redis 不参与分类，所有命令默认放行，ReadOnly 对其无意义。
+	readOnly := true
+	allowSet := make(map[string]bool, len(allowOps))
+	for _, op := range allowOps {
+		allowSet[op] = true
+	}
+	if allowSet["all"] {
+		for _, op := range []string{"dql", "dml", "ddl", "dcl", "tcl", "utility"} {
+			allowSet[op] = true
+		}
+	}
+	if typ == "redis" {
+		readOnly = false
+	} else {
+		readOnly = !(allowSet["dml"] || allowSet["ddl"] || allowSet["dcl"] || allowSet["tcl"] || allowSet["utility"])
+	}
+
 	// 返回结构体指针 &Config{...}。
 	// 调用方拿到 *Config 后可以传给驱动，避免复制整个结构体。
 	return &Config{
@@ -162,7 +191,44 @@ func Normalize(o Options) (*Config, error) {
 		Format:   format,
 		MaxRows:  o.MaxRows,
 		Timeout:  o.Timeout,
-		// 安全要求：无论用户传什么，这里都强制只读。
-		ReadOnly: true,
+		// 默认只读；只有显式传 --allow-ops 才会放开。
+		ReadOnly: readOnly,
+		AllowOps: allowOps,
 	}, nil
+}
+
+// NormalizeAllowOps 解析逗号分隔的 --allow-ops 取值。
+//
+// 参数 raw 为原始字符串，如 "dml,ddl"；允许 dql、dml、ddl、dcl、tcl、utility、all。
+// 返回去重、小写、去空白后的列表；raw 为空时返回 nil 表示默认只读。
+// 出现未知取值或空项时返回错误。
+//
+// @author 张磊
+func NormalizeAllowOps(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+
+	valid := map[string]bool{
+		"dql": true, "dml": true, "ddl": true, "dcl": true,
+		"tcl": true, "utility": true, "all": true,
+	}
+	seen := map[string]bool{}
+	ops := make([]string, 0, 7)
+	for _, part := range strings.Split(raw, ",") {
+		op := strings.ToLower(strings.TrimSpace(part))
+		if op == "" {
+			return nil, fmt.Errorf("--allow-ops contains an empty value")
+		}
+		if !valid[op] {
+			return nil, fmt.Errorf("unsupported --allow-ops value %q (want dql, dml, ddl, dcl, tcl, utility or all)", part)
+		}
+		if seen[op] {
+			continue
+		}
+		seen[op] = true
+		ops = append(ops, op)
+	}
+	return ops, nil
 }

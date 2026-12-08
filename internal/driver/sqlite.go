@@ -29,7 +29,8 @@ func (d *SQLite) Open(ctx context.Context, cfg config.Config) error {
 		return New(CodeInvalidArgs, "--database is required for sqlite", "使用 --database 指定 SQLite 数据库文件路径")
 	}
 
-	// 只读模式不允许“打开不存在文件时自动创建空库”。
+	// 只读模式（默认）不允许“打开不存在文件时自动创建空库”。
+	// 传 --allow-ops dml/ddl 后 ReadOnly 为 false，允许创建。
 	// os.Stat 返回 (FileInfo, error)；用 _ 忽略不需要的文件信息。
 	if cfg.ReadOnly && !strings.HasPrefix(path, "file:") {
 		if _, err := os.Stat(path); err != nil {
@@ -123,7 +124,7 @@ func classifySQLite(err error) *CLIError {
 		case 5, 6: // SQLITE_BUSY / SQLITE_LOCKED
 			return New(CodeQueryTimeout, se.Error(), "数据库被其他连接占用，稍后重试或增大 --timeout")
 		case 8: // SQLITE_READONLY
-			return New(CodeQueryDenied, se.Error(), "数据库处于只读状态，去掉 --read-only 才能写入")
+			return New(CodeQueryDenied, se.Error(), "数据库处于只读状态；确需写入请传 --allow-ops dml 或 ddl")
 		case 14, 26: // SQLITE_CANTOPEN / SQLITE_NOTADB
 			return New(CodeInvalidArgs, se.Error(), "检查 --database 是否为有效的 SQLite 文件路径")
 		}

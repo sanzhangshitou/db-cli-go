@@ -59,12 +59,17 @@ func (d *MySQL) Open(ctx context.Context, cfg config.Config) error {
 	}
 
 	// 会话级加固：只读事务 + 服务端行数上限 + 服务端执行时间上限。
+	// 默认只读；传 --allow-ops dml/ddl 后不再设置会话只读。
 	// 某些 MySQL 分支可能不支持 MAX_EXECUTION_TIME，这里忽略错误（best-effort）。
-	for _, stmt := range []string{
-		"SET SESSION TRANSACTION READ ONLY",
+	stmts := make([]string, 0, 3)
+	if cfg.ReadOnly {
+		stmts = append(stmts, "SET SESSION TRANSACTION READ ONLY")
+	}
+	stmts = append(stmts,
 		fmt.Sprintf("SET SESSION sql_select_limit = %d", cfg.MaxRows+1),
 		fmt.Sprintf("SET SESSION MAX_EXECUTION_TIME = %d", cfg.Timeout*1000),
-	} {
+	)
+	for _, stmt := range stmts {
 		// _, _ = 忽略返回的 sql.Result 和 error。
 		_, _ = db.ExecContext(ctx, stmt)
 	}

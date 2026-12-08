@@ -54,6 +54,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) (code int) {
 		maxRows  int
 		timeout  int
 		readOnly bool
+		allowOps string
 		help     bool
 		schema   bool
 	)
@@ -80,6 +81,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) (code int) {
 	fs.IntVar(&maxRows, "max-rows", config.DefaultMaxRows, "")
 	fs.IntVar(&timeout, "timeout", config.DefaultTimeout, "")
 	fs.BoolVar(&readOnly, "read-only", false, "")
+	fs.StringVar(&allowOps, "allow-ops", "", "")
 	fs.BoolVar(&help, "help", false, "")
 	fs.BoolVar(&help, "h", false, "")
 	fs.BoolVar(&schema, "schema", false, "")
@@ -131,16 +133,18 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) (code int) {
 		Format:   format,
 		MaxRows:  maxRows,
 		Timeout:  timeout,
+		AllowOps: allowOps,
 	})
 	if err != nil {
 		fail(stdout, driver.New(driver.CodeInvalidArgs, err.Error(), "运行 dbcli --help 查看参数用法"))
 		return 2
 	}
 
-	// 只读校验在建立连接之前进行：写语句不会碰到数据库。
+	// 只读校验在建立连接之前进行：未放行的写语句不会碰到数据库。
+	// 默认只读；传 --allow-ops 后仅放开指定类别。
 	// 被拒绝时把原始 SQL 放进 ManualSQL，供 Agent 提示用户手动执行。
-	if err := guard.Check(cfg.Type, cfg.Query); err != nil {
-		e := driver.New(driver.CodeQueryDenied, err.Error(), "dbcli 为只读工具，已阻止修改数据；请将 error.manual_sql 交给用户手动执行")
+	if err := guard.CheckWithOps(cfg.Type, cfg.Query, cfg.AllowOps); err != nil {
+		e := driver.New(driver.CodeQueryDenied, err.Error(), "默认只读，已阻止未放行的操作；确需执行请显式传 --allow-ops <类别>（dql,dml,ddl,dcl,tcl,utility 或 all），或将 error.manual_sql 交给用户手动执行")
 		e.ManualSQL = cfg.Query
 		fail(stdout, e)
 		return 1

@@ -49,35 +49,76 @@ func TestCheckSQLiteReadOnly(t *testing.T) {
 	}
 }
 
-func TestCheckRedisReadOnly(t *testing.T) {
+// TestCheckSQLWithAllowOps 覆盖 --allow-ops 的类别放行与安全限制。
+func TestCheckSQLWithAllowOps(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+		ops   []string
+		want  bool
+	}{
+		{"dml insert", "insert into t values (1)", []string{"dml"}, true},
+		{"dml update", "update t set a = 1", []string{"dml"}, true},
+		{"dml delete trailing semicolon", "delete from t where id = 1;", []string{"dml"}, true},
+		{"dml does not allow ddl", "create table t(id int)", []string{"dml"}, false},
+		{"ddl create database", "create database trae", []string{"ddl"}, true},
+		{"ddl does not allow dml", "insert into t values (1)", []string{"ddl"}, false},
+		{"all allows both", "insert into t values (1)", []string{"all"}, true},
+		{"all allows ddl", "drop table t", []string{"all"}, true},
+		{"dcl grant", "grant select on t to u", []string{"dcl"}, true},
+		{"ddl does not allow dcl", "grant select on t to u", []string{"ddl"}, false},
+		{"tcl commit", "commit", []string{"tcl"}, true},
+		{"tcl begin", "begin", []string{"tcl"}, true},
+		{"tcl lock table", "lock table t in exclusive mode", []string{"tcl"}, true},
+		{"tcl set transaction", "set transaction read write", []string{"tcl"}, true},
+		{"utility set", "set search_path = public", []string{"utility"}, true},
+		{"tcl does not allow utility set", "set search_path = public", []string{"tcl"}, false},
+		{"utility vacuum", "vacuum t", []string{"utility"}, true},
+		{"ddl rename", "rename table a to b", []string{"ddl"}, true},
+		{"all allows unknown statement", "dbcc checkdb", []string{"all"}, true},
+		{"unknown statement denied", "dbcc checkdb", []string{"ddl"}, false},
+		{"dql select always allowed", "select 1", []string{"dql"}, true},
+		{"multi statement still denied", "insert into t values (1); delete from t", []string{"dml"}, false},
+		{"with insert allowed by dml", "with x as (select 1) insert into t select * from x", []string{"dml"}, true},
+		{"with insert denied without dml", "with x as (select 1) insert into t select * from x", []string{"ddl"}, false},
+		{"explain analyze delete allowed by dml", "explain analyze delete from t", []string{"dml"}, true},
+		{"locking read allowed by dml", "select * from t for update", []string{"dml"}, true},
+		{"locking read denied without dml", "select * from t for update", nil, false},
+		{"select into outfile always denied", "select * into outfile '/tmp/x' from t", []string{"all"}, false},
+	}
+	for _, tc := range cases {
+		err := CheckWithOps("mysql", tc.query, tc.ops)
+		if tc.want && err != nil {
+			t.Errorf("%s: query %q should be allowed with %v, got: %v", tc.name, tc.query, tc.ops, err)
+		}
+		if !tc.want && err == nil {
+			t.Errorf("%s: query %q should be denied with %v", tc.name, tc.query, tc.ops)
+		}
+	}
+}
+
+// TestCheckRedisAllCommands 覆盖 Redis 不再参与分类：所有非空命令默认放行。
+func TestCheckRedisAllCommands(t *testing.T) {
 	allowed := []string{
 		"GET user:1",
 		"PING",
-		"MGET a b",
-		"HGET user:1 name",
 		"HGETALL user:1",
 		"SCAN 0 MATCH user:* COUNT 10",
-		"TTL k",
-		"TYPE k",
-		"EXISTS k",
-	}
-	for _, q := range allowed {
-		if err := Check("redis", q); err != nil {
-			t.Errorf("command %q should be allowed, got: %v", q, err)
-		}
-	}
-
-	denied := []string{
 		"SET k v",
 		"DEL k",
+		"HSET h f v",
 		"FLUSHALL",
 		"EVAL \"return 1\" 0",
-		"KEYS *", // high CPU on large keyspaces
-		"",
+		"KEYS *",
 	}
-	for _, q := range denied {
-		if err := Check("redis", q); err == nil {
-			t.Errorf("command %q should be denied in read-only mode", q)
+	for _, q := range allowed {
+		for _, ops := range [][]string{nil, {"dml"}, {"all"}} {
+			if err := CheckWithOps("redis", q, ops); err != nil {
+				t.Errorf("command %q should be allowed (allow-ops=%v), got: %v", q, ops, err)
+			}
 		}
+	}
+	if err := Check("redis", "   "); err == nil {
+		t.Fatal("empty command must still be denied")
 	}
 }

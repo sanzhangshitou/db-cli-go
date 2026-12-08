@@ -77,14 +77,16 @@ func TestRunHelpAndSchemaIncludeSQLite(t *testing.T) {
 	}
 	var help struct {
 		Args []struct {
-			Name    string   `json:"name"`
-			Enum    []string `json:"enum"`
-			Default any      `json:"default"`
+			Name        string   `json:"name"`
+			Enum        []string `json:"enum"`
+			Default     any      `json:"default"`
+			Description string   `json:"description"`
 		} `json:"args"`
 		ErrorCodes []string `json:"error_codes"`
 	}
 	decodeCLIJSON(t, out, &help)
 	var typeEnum []string
+	allowOpsDoc := false
 	for _, a := range help.Args {
 		if a.Name == "type" {
 			typeEnum = a.Enum
@@ -92,6 +94,18 @@ func TestRunHelpAndSchemaIncludeSQLite(t *testing.T) {
 		if a.Name == "read-only" && a.Default != true {
 			t.Fatalf("--help read-only default = %v, want true", a.Default)
 		}
+		if a.Name == "allow-ops" {
+			allowOpsDoc = true
+			if a.Default != "read-only" {
+				t.Fatalf("--help allow-ops default = %v, want read-only", a.Default)
+			}
+			if !strings.Contains(strings.ToUpper(a.Description), "READ-ONLY") {
+				t.Fatalf("--help allow-ops must state default read-only: %q", a.Description)
+			}
+		}
+	}
+	if !allowOpsDoc {
+		t.Fatal("--help missing allow-ops arg")
 	}
 	if !contains(typeEnum, "sqlite") {
 		t.Fatalf("--help type enum missing sqlite: %v", typeEnum)
@@ -202,6 +216,56 @@ func TestRunAlwaysReadOnlyReturnsManualSQL(t *testing.T) {
 	decodeCLIJSON(t, out, &res)
 	if len(res.Rows) != 1 || res.Rows[0][0] != "alice" {
 		t.Fatalf("write was executed unexpectedly: %s", out)
+	}
+}
+
+// TestRunAllowOps 验证 --allow-ops 对 SQLite 的端到端放行与类别隔离。
+func TestRunAllowOps(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "app.db")
+	seedSQLite(t, dbPath,
+		"create table t(id integer primary key, name text)",
+		"insert into t(id, name) values (1, 'alice')")
+
+	// 默认只读：DML 被拒绝（已有用例覆盖），这里验证放行后可以执行。
+	code, out := runCLI("-t", "sqlite", "-d", dbPath, "--allow-ops", "dml",
+		"-q", "insert into t(id, name) values (2, 'bob')")
+	if code != 0 {
+		t.Fatalf("allow dml insert exit = %d, output = %s", code, out)
+	}
+
+	code, out = runCLI("-t", "sqlite", "-d", dbPath, "-q", "select name from t order by id")
+	if code != 0 {
+		t.Fatalf("select exit = %d, output = %s", code, out)
+	}
+	var res cliSQLResult
+	decodeCLIJSON(t, out, &res)
+	if len(res.Rows) != 2 || res.Rows[1][0] != "bob" {
+		t.Fatalf("insert was not executed: %s", out)
+	}
+
+	// dml 不包含 ddl：建表仍被拒绝。
+	code, out = runCLI("-t", "sqlite", "-d", dbPath, "--allow-ops", "dml",
+		"-q", "create table x(id integer)")
+	if code != 1 {
+		t.Fatalf("ddl with dml exit = %d, want 1, output = %s", code, out)
+	}
+	var e cliErrorResult
+	decodeCLIJSON(t, out, &e)
+	if e.Error.Code != "QUERY_DENIED" || e.Error.ManualSQL == "" {
+		t.Fatalf("expected QUERY_DENIED with manual_sql, got %s", out)
+	}
+
+	// all 放开 DDL。
+	code, out = runCLI("-t", "sqlite", "-d", dbPath, "--allow-ops", "all",
+		"-q", "create table x(id integer)")
+	if code != 0 {
+		t.Fatalf("ddl with all exit = %d, output = %s", code, out)
+	}
+
+	// 非法取值属于参数错误。
+	code, out = runCLI("-t", "sqlite", "-d", dbPath, "--allow-ops", "bogus", "-q", "select 1")
+	if code != 2 {
+		t.Fatalf("invalid allow-ops exit = %d, want 2, output = %s", code, out)
 	}
 }
 

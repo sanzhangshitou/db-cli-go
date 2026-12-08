@@ -10,9 +10,9 @@ import (
 )
 
 // Version 是 CLI 版本号，--help / --schema 都从这里取值。
-const Version = "0.3.0"
+const Version = "0.5.0"
 
-const usageLine = "dbcli --type <type> [--host <host>] [--port <port>] [--user <user>] [--pwd <pwd>] [--database <db>] --query <query>"
+const usageLine = "dbcli --type <type> [--host <host>] [--port <port>] [--user <user>] [--pwd <pwd>] [--database <db>] [--allow-ops <ops>] --query <query>"
 
 // 包级变量：errorCodes 是切片，exitCodes 是 map（键值对）。
 // 它们与 --help 输出保持一致，修改时要同步。
@@ -89,12 +89,13 @@ func argDocs() []helpArg {
 		{Name: "pwd-file", Required: false, Type: "string", Description: "Read password from file (trailing newline stripped)"},
 		{Name: "database", Alias: "-d", Required: false, Type: "string", Description: "Database name (MySQL/PostgreSQL) or SQLite database file path (required for sqlite)"},
 		{Name: "db", Required: false, Type: "int", Default: 0, Description: "Redis logical DB index"},
-		{Name: "query", Alias: "-q", Required: true, Type: "string", Description: "SQL statement (mysql/pgsql/sqlite) or Redis read command (redis); must be read-only"},
+		{Name: "query", Alias: "-q", Required: true, Type: "string", Description: "SQL statement (mysql/pgsql/sqlite, read-only by default) or Redis command (redis, all commands allowed)"},
 		{Name: "sql", Required: false, Type: "string", Description: "Alias of --query"},
 		{Name: "format", Required: false, Type: "enum", Enum: []string{"json", "table"}, Default: "json", Description: "Output format"},
 		{Name: "max-rows", Required: false, Type: "int", Default: config.DefaultMaxRows, Description: fmt.Sprintf("Max rows to return (1-%d)", config.MaxRowsLimit)},
 		{Name: "timeout", Required: false, Type: "int", Default: config.DefaultTimeout, Description: fmt.Sprintf("Timeout in seconds (1-%d)", config.TimeoutLimit)},
-		{Name: "read-only", Required: false, Type: "bool", Default: true, Description: "Always enforced (kept for compatibility); write statements return QUERY_DENIED with error.manual_sql"},
+		{Name: "read-only", Required: false, Type: "bool", Default: true, Description: "Kept for compatibility. Read-only is the default; use --allow-ops to enable other operations"},
+		{Name: "allow-ops", Required: false, Type: "list", Enum: []string{"dql", "dml", "ddl", "dcl", "tcl", "utility", "all"}, Default: "read-only", Description: "Comma-separated SQL operation categories to allow: dql (SELECT/VALUES/TABLE/SHOW/DESCRIBE/EXPLAIN/WITH, already allowed), dml (INSERT/UPDATE/DELETE/MERGE/REPLACE/COPY), ddl (CREATE/ALTER/DROP/TRUNCATE/RENAME/COMMENT/ATTACH/DETACH/...), dcl (GRANT/REVOKE), tcl (BEGIN/START/COMMIT/ROLLBACK/SAVEPOINT/RELEASE/LOCK/...), utility (SET/USE/CALL/EXECUTE/VACUUM/ANALYZE/PRAGMA/...), all. Default (empty) is READ-ONLY SQL. Redis ignores this option: all Redis commands are allowed"},
 		{Name: "help", Alias: "-h", Required: false, Type: "bool", Default: false, Description: "Print help. JSON when stdout is not a TTY"},
 		{Name: "schema", Required: false, Type: "bool", Default: false, Description: "Print machine-readable schema and exit"},
 	}
@@ -105,7 +106,7 @@ func buildHelpDoc() helpDoc {
 	return helpDoc{
 		Name:        "dbcli",
 		Version:     Version,
-		Description: "Universal database query CLI for AI agents. Supports MySQL, PostgreSQL, Redis, SQLite.",
+		Description: "Universal database query CLI for AI agents. SQL is read-only by default (opt in to other operation classes with --allow-ops); Redis commands are all allowed. Supports MySQL, PostgreSQL, Redis, SQLite.",
 		Usage:       usageLine,
 		Args:        argDocs(),
 		Examples: []helpExample{
@@ -113,6 +114,8 @@ func buildHelpDoc() helpDoc {
 			{Description: "PostgreSQL: query current time", Cmd: `dbcli --type pgsql --host 127.0.0.1 --port 5432 --user postgres --pwd $DBCLI_PWD --database app --query "select now()"`},
 			{Description: "Redis: read a hash", Cmd: `dbcli --type redis --host 127.0.0.1 --port 6379 --pwd $DBCLI_PWD --db 0 --query "HGETALL user:1"`},
 			{Description: "SQLite: query current time", Cmd: `dbcli --type sqlite --database ./app.db --query "select datetime('now')"`},
+			{Description: "MySQL: allow DML only (default is read-only)", Cmd: `dbcli --type mysql --host 127.0.0.1 --port 3306 --user root --pwd $DBCLI_PWD --database app --allow-ops dml --query "update users set name = 'x' where id = 1"`},
+			{Description: "PostgreSQL: allow DDL only", Cmd: `dbcli --type pgsql --host 127.0.0.1 --port 5432 --user postgres --pwd $DBCLI_PWD --database app --allow-ops ddl --query "create database trae"`},
 		},
 		OutputSchema: map[string]any{
 			"success_sql": map[string]any{
@@ -143,8 +146,8 @@ func buildHelpDoc() helpDoc {
 				"ok": false,
 				"error": map[string]string{
 					"code":       "QUERY_DENIED",
-					"message":    "statement UPDATE is not allowed in read-only mode (...)",
-					"suggestion": "dbcli 为只读工具，已阻止修改数据；请将 error.manual_sql 交给用户手动执行",
+					"message":    "statement UPDATE is not allowed (default is read-only; pass --allow-ops dml to allow it)",
+					"suggestion": "默认只读，已阻止未放行的操作；确需执行请显式传 --allow-ops <类别>（dql,dml,ddl,dcl,tcl,utility 或 all），或将 error.manual_sql 交给用户手动执行",
 					"manual_sql": "UPDATE users SET name = 'x' WHERE id = 1",
 				},
 			},
@@ -207,7 +210,13 @@ func writeIndentedJSON(w io.Writer, v any) {
 const textHelp = `dbcli v%s — Universal database query CLI for AI agents
 
 USAGE
-  dbcli --type <type> [--host <host>] [--port <port>] [--user <user>] [--pwd <pwd>] [--database <db>] --query <query>
+  dbcli --type <type> [--host <host>] [--port <port>] [--user <user>] [--pwd <pwd>] [--database <db>] [--allow-ops <ops>] --query <query>
+
+SQL READ-ONLY BY DEFAULT
+  Without --allow-ops, only DQL (read) statements are executed:
+  SELECT, VALUES, TABLE, SHOW, DESCRIBE, EXPLAIN, WITH
+  Any other SQL operation returns QUERY_DENIED and is never sent to the database.
+  Redis does NOT use this classification: all Redis commands are allowed.
 
 TYPES
   mysql     MySQL         default port 3306
@@ -224,12 +233,16 @@ ARGS
       --pwd-file   string   optional   read password from file
   -d, --database   string   optional   MySQL/PostgreSQL database name, or SQLite file path (required for sqlite)
       --db         int      optional   redis logical DB, default 0
-  -q, --query      string   required   SQL (read-only) or Redis read command
+  -q, --query      string   required   SQL (read-only by default) or Redis command (all allowed)
       --sql        string   optional   alias of --query
       --format     enum     optional   json (default) | table
       --max-rows   int      optional   default 1000, max 10000
       --timeout    int      optional   seconds, default 30, max 300
-      --read-only  bool     optional   always enforced; kept for compatibility
+      --read-only  bool     optional   kept for compatibility; reads are the default
+      --allow-ops  list     optional   comma-separated SQL classes:
+                                       dql | dml | ddl | dcl | tcl | utility | all
+                                       default empty = READ-ONLY (only dql: select/values/table/show/describe/explain/with)
+                                       ignored for redis (all Redis commands allowed)
   -h, --help       bool     optional   print help (JSON when not a TTY)
       --schema     bool     optional   print machine-readable schema and exit
 
@@ -238,13 +251,18 @@ EXAMPLES
   PgSQL:  dbcli -t pgsql  -H 127.0.0.1 -P 5432 -u postgres --pwd $DBCLI_PWD -d app -q "select now()"
   Redis:  dbcli -t redis  -H 127.0.0.1 -P 6379              --pwd $DBCLI_PWD --db 0 -q "HGETALL user:1"
   SQLite: dbcli -t sqlite --database ./app.db -q "select datetime('now')"
+  Write:  dbcli -t mysql  -H 127.0.0.1 -P 3306 -u root     --pwd $DBCLI_PWD -d app --allow-ops dml -q "update t set name='x' where id=1"
+  DDL:    dbcli -t pgsql  -H 127.0.0.1 -P 5432 -u postgres --pwd $DBCLI_PWD -d app --allow-ops ddl -q "create database trae"
+  Multi:  dbcli -t pgsql  -H 127.0.0.1 -P 5432 -u postgres --pwd $DBCLI_PWD -d app --allow-ops ddl,dcl -q "grant select on t to u"
+  Redis:  all commands are allowed; --allow-ops is not required (e.g. -q "SET k v")
 
 OUTPUT (default JSON)
   success (sql):   {"ok":true,"type":"mysql","columns":[...],"rows":[[...]],"row_count":1,"truncated":false,"elapsed_ms":3}
   success (redis): {"ok":true,"type":"redis","result":...,"truncated":false,"elapsed_ms":1}
   error:           {"ok":false,"error":{"code":"CONN_REFUSED","message":"...","suggestion":"..."}}
   write denied:    {"ok":false,"error":{"code":"QUERY_DENIED","message":"...","suggestion":"...","manual_sql":"UPDATE ..."}}
-                   dbcli never executes writes; show manual_sql to the user instead.
+                   returned only when --allow-ops did not allow the SQL operation (default is read-only);
+                   pass the matching class (dml/ddl/dcl/tcl/utility or all) to execute it, or show manual_sql to the user.
 
 ERROR CODES
   INVALID_ARGS  CONN_REFUSED  CONN_TIMEOUT  AUTH_FAILED  QUERY_SYNTAX
