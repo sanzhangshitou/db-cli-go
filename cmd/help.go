@@ -10,7 +10,7 @@ import (
 )
 
 // Version 是 CLI 版本号，--help / --schema 都从这里取值。
-const Version = "1.0.1"
+const Version = "1.1.1"
 
 const usageLine = "dbcli --type <type> [--host <host>] [--port <port>] [--user <user>] [--pwd <pwd>] [--database <db>] [--allow-ops <ops>] --query <query>"
 
